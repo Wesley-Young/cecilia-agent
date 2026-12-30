@@ -239,14 +239,14 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
         <div
           role="separator"
           aria-orientation="vertical"
-          aria-label="调整 Agent 面板宽度"
+          aria-label="调整 Copilot 面板宽度"
           className="cag-copilot-resizer"
           onPointerDown={handleResizePointerDown}
         />
 
         <div className="cag-copilot-header">
           <div className="cag-copilot-title-wrap">
-            <span className="cag-copilot-title">Agent</span>
+            <span className="cag-copilot-title">Copilot</span>
           </div>
           <div className="cag-copilot-actions">
             <ModelPicker
@@ -300,7 +300,7 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
         <AlertDialog
           isOpen={confirmClear}
           title="清空对话"
-          description="仅清空此处的 Agent 记录，不影响 QQ 聊天记录。"
+          description="仅清空此处的 Copilot 记录，不影响 QQ 聊天记录。"
           confirmLabel="清空"
           cancelLabel="取消"
           danger

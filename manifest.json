@@ -3,7 +3,7 @@
   "apiVersion": 1,
   "id": "agent",
   "name": "AI Agent",
-  "description": "多供应商 AI Agent 工作台与聊天助手，支持跨会话检索、聊天总结与图片理解",
+  "description": "多供应商 AI Agent 工作台与会话 Copilot，支持跨会话检索、聊天总结与图片理解",
   "version": "1.0.0",
   "author": "Cecilia",
   "minCeciliaVersion": "0.29.1",

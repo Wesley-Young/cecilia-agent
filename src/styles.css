@@ -1842,6 +1842,12 @@
   text-overflow: ellipsis;
 }
 
+.cag-web-sub {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
 .cag-provider-actions {
   display: flex;
   align-items: center;

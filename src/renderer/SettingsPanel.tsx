@@ -247,6 +247,8 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
 
   const [systemPrompt, setSystemPrompt] = useState('');
   const [savingPrompt, setSavingPrompt] = useState(false);
+  const [webApiKey, setWebApiKey] = useState('');
+  const [savingWebKey, setSavingWebKey] = useState(false);
 
   useEffect(() => {
     if (!state) return;
@@ -288,6 +290,41 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
       toast.danger(error instanceof Error ? error.message : '保存失败');
     } finally {
       setSavingPrompt(false);
+    }
+  };
+
+  const handleToggleWebTools = async (enabled: boolean) => {
+    try {
+      await ctx.rpc.mutate('settings.update', { webToolsEnabled: enabled });
+    } catch (error) {
+      toast.danger(error instanceof Error ? error.message : '更新失败');
+    }
+  };
+
+  const handleSaveWebKey = async () => {
+    const trimmed = webApiKey.trim();
+    if (!trimmed) return;
+    setSavingWebKey(true);
+    try {
+      await ctx.rpc.mutate('settings.update', { webToolsApiKey: trimmed });
+      setWebApiKey('');
+      toast('已保存');
+    } catch (error) {
+      toast.danger(error instanceof Error ? error.message : '保存失败');
+    } finally {
+      setSavingWebKey(false);
+    }
+  };
+
+  const handleClearWebKey = async () => {
+    setSavingWebKey(true);
+    try {
+      await ctx.rpc.mutate('settings.update', { webToolsApiKey: '' });
+      setWebApiKey('');
+    } catch (error) {
+      toast.danger(error instanceof Error ? error.message : '清除失败');
+    } finally {
+      setSavingWebKey(false);
     }
   };
 
@@ -339,6 +376,55 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
     </div>
   );
 
+  const webKeySourceText = state.hasWebToolsApiKey
+    ? '当前使用独立 API Key'
+    : state.reusableDeepSeekProvider
+      ? `自动复用供应商「${state.reusableDeepSeekProvider.name}」的 API Key`
+      : '请填写独立 API Key，或在「供应商」中添加 api.deepseek.com 渠道';
+
+  const webContent = (
+    <div className="cag-settings-section">
+      <Card className="cag-provider-card">
+        <div className="cag-provider-main">
+          <div className="cag-provider-head">
+            <span className="cag-provider-name">DeepSeek 联网搜索与网页读取</span>
+          </div>
+          <div className="cag-web-sub">{webKeySourceText}</div>
+        </div>
+        <div className="cag-provider-actions">
+          <Switch
+            size="sm"
+            isSelected={state.settings.webToolsEnabled}
+            aria-label="启用 DeepSeek 联网搜索与网页读取"
+            onChange={(selected) => void handleToggleWebTools(selected)}
+          />
+        </div>
+      </Card>
+
+      <TextField
+        label="独立 API Key（可选）"
+        type="password"
+        value={webApiKey}
+        onChange={setWebApiKey}
+        placeholder={
+          state.hasWebToolsApiKey
+            ? '已设置独立密钥，留空保持不变'
+            : state.reusableDeepSeekProvider
+              ? `留空则复用「${state.reusableDeepSeekProvider.name}」的密钥`
+              : 'sk-...'
+        }
+        monospace
+        labelAction={
+          state.hasWebToolsApiKey ? (
+            <Button variant="ghost" size="sm" isPending={savingWebKey} onPress={() => void handleClearWebKey()}>
+              清除
+            </Button>
+          ) : undefined
+        }
+      />
+    </div>
+  );
+
   const promptContent = (
     <div className="cag-settings-section">
       <TextArea
@@ -363,6 +449,7 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
           className="cag-tabs-fit"
           items={[
             { id: 'providers', label: '供应商' },
+            { id: 'web', label: '联网' },
             { id: 'prompt', label: '提示词' },
           ]}
         />
@@ -371,6 +458,16 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
             <Plus size={14} />
             <span>添加供应商</span>
           </Button>
+        ) : tab === 'web' ? (
+          <Button
+            variant="primary"
+            size="sm"
+            isPending={savingWebKey}
+            isDisabled={!webApiKey.trim()}
+            onPress={() => void handleSaveWebKey()}
+          >
+            保存
+          </Button>
         ) : (
           <Button variant="primary" size="sm" isPending={savingPrompt} onPress={() => void handleSavePrompt()}>
             保存
@@ -378,7 +475,7 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
         )}
       </div>
 
-      {tab === 'providers' ? providersContent : promptContent}
+      {tab === 'providers' ? providersContent : tab === 'web' ? webContent : promptContent}
 
       {editorDraft ? (
         <ProviderEditorDialog

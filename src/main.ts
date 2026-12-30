@@ -5,12 +5,12 @@ import { fetchProviderModels } from './main/providers.ts';
 import { AgentRunner } from './main/runner.ts';
 import { AgentStore, toSessionSummary } from './main/store.ts';
 import type {
-  AgentSettings,
   CompactSessionInput,
   CreateSessionInput,
   FetchModelsInput,
   RegenerateAgentInput,
   RunAgentInput,
+  UpdateAgentSettingsInput,
   UpsertProviderInput,
 } from './types.ts';
 
@@ -64,7 +64,7 @@ export default defineMainPlugin({
       return { models };
     });
 
-    ctx.rpc.handle<Partial<AgentSettings>>('settings.update', async (patch) => {
+    ctx.rpc.handle<UpdateAgentSettingsInput>('settings.update', async (patch) => {
       const state = await store.updateSettings(patch);
       ctx.rpc.emit('agent:event', { type: 'state:updated', state });
       return state;

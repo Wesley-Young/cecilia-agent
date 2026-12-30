@@ -1,12 +1,13 @@
 # AI Agent（`cecilia-agent`）
 
-[Cecilia](https://github.com/Wesley-Young/Cecilia) 外部插件：多供应商 AI Agent 工作台与会话侧边栏助手。
+[Cecilia](https://github.com/Wesley-Young/Cecilia) 外部插件：多供应商 AI Agent 工作台与会话 Copilot。
 
 ## 功能
 
 - **多供应商与模型切换**：支持 OpenAI Responses、OpenAI Chat Completions、Anthropic Messages 与 Google Generative AI，支持拉取模型列表与全局模型切换。
-- **工作台与侧边栏**：提供独立 Agent 工作台与聊天侧边栏，按账号隔离持久化对话记录；侧边栏会话可转入工作台继续查看。
+- **Agent 工作台与会话 Copilot**：提供独立 Agent 工作台与聊天内 Copilot 侧边栏，按账号隔离持久化对话记录；Copilot 会话可转入工作台继续查看。
 - **只读聊天工具**：支持读取账号信息、会话列表、近期消息、上下文、全文搜索、好友、群聊与群成员信息，以及聊天图片、轻应用卡片、表情回应与合并转发展开；回复支持原消息跳转引用。
+- **可选联网工具**：支持在设置中开启 DeepSeek Web Search / Web Fetch（`api.deepseek.com`），可自动复用官方 DeepSeek 供应商密钥或填写独立密钥，跨任意模型生效。
 - **右键菜单与命令**：支持从消息、会话、图片查看器右键菜单及命令面板唤起，仅填入输入框，不自动发送。
 
 ## 权限

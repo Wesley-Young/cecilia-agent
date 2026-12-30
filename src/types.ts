@@ -22,11 +22,22 @@ export interface AgentSettings {
   lastProviderId: string;
   lastModelId: string;
   systemPrompt: string;
+  /** Enable DeepSeek Web Search & Web Fetch tools (`api.deepseek.com/v1/tools/*`). */
+  webToolsEnabled: boolean;
+}
+
+export interface UpdateAgentSettingsInput extends Partial<AgentSettings> {
+  /** Standalone DeepSeek Web Tools API key: omit to keep existing, empty string to clear, non-empty to set. */
+  webToolsApiKey?: string;
 }
 
 export interface AgentStateSnapshot {
   providers: PublicProviderConfig[];
   settings: AgentSettings;
+  /** Whether a dedicated standalone DeepSeek Web Tools API key is saved in `ctx.secrets`. */
+  hasWebToolsApiKey: boolean;
+  /** Official `api.deepseek.com` provider whose API key can be reused automatically when no standalone key is set. */
+  reusableDeepSeekProvider: { id: string; name: string } | null;
   activeProfileId: string | null;
 }
 
@@ -281,4 +292,5 @@ export const DEFAULT_AGENT_SETTINGS: AgentSettings = {
   lastProviderId: '',
   lastModelId: '',
   systemPrompt: '',
+  webToolsEnabled: false,
 };

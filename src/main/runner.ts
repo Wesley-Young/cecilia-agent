@@ -913,7 +913,8 @@ export class AgentRunner {
         modelId,
       });
 
-      const tools = createCeciliaReadOnlyTools(this.ctx, boundPeer);
+      const webToolsApiKey = await this.store.resolveWebToolsApiKey();
+      const tools = createCeciliaReadOnlyTools(this.ctx, boundPeer, { webToolsApiKey });
       const system = buildSystemPrompt(this.ctx, settings, boundPeer, boundPeerTitle);
       const currentUserModelMessage = await buildCurrentUserMessage(this.ctx, userMessage, controller.signal);
 

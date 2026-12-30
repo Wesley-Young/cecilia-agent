@@ -192,7 +192,7 @@ export function NavWorkspaceSidebar() {
                     size={12}
                     className={chatSectionOpen ? 'cag-chevron cag-chevron-open' : 'cag-chevron'}
                   />
-                  <span>会话助手</span>
+                  <span>Copilot</span>
                 </button>
                 <div
                   className={chatSectionOpen ? 'cag-collapse cag-collapse-open' : 'cag-collapse'}
@@ -227,7 +227,7 @@ export function NavWorkspaceSidebar() {
         description={
           deleteTarget
             ? deleteTarget.scope === 'chat'
-              ? `删除「${deleteTarget.title}」的 Agent 记录？不影响 QQ 聊天记录。`
+              ? `删除「${deleteTarget.title}」的 Copilot 记录？不影响 QQ 聊天记录。`
               : `删除「${deleteTarget.title}」后无法恢复。`
             : ''
         }

@@ -22,12 +22,12 @@ interface HeaderActionButtonProps {
 function CopilotHeaderButton({ activeSidePanel, openSidePanel, closeSidePanel }: HeaderActionButtonProps) {
   const isOpen = activeSidePanel === SIDE_PANEL_ID;
   return (
-    <Tooltip content="Agent" placement="bottom">
+    <Tooltip content="Copilot" placement="bottom">
       <Button
         variant="ghost"
         size="sm"
         isIconOnly
-        aria-label="Agent"
+        aria-label="Copilot"
         className={isOpen ? 'cag-header-btn cag-header-btn-active' : 'cag-header-btn'}
         onPress={() => {
           if (isOpen) {
@@ -82,10 +82,10 @@ export default defineRendererPlugin({
       renderMain: () => <NavWorkspaceMain ctx={ctx} />,
     });
 
-    // 3. Per-chat Agent Side Panel + chat header action button.
+    // 3. Per-chat Copilot Side Panel + chat header action button.
     ctx.panels.registerChatSidePanel({
       id: SIDE_PANEL_ID,
-      title: 'Agent',
+      title: 'Copilot',
       priority: 30,
       render: ({ conversation, isOpen, close }) => (
         <ChatCopilotPanel ctx={ctx} conversation={conversation} isOpen={isOpen} close={close} />
@@ -119,7 +119,7 @@ export default defineRendererPlugin({
 
     ctx.commands.register({
       id: 'toggle-copilot',
-      title: '切换当前会话 Agent',
+      title: '切换 Copilot',
       category: 'Agent',
       keywords: ['copilot', 'ai', 'summary', '总结'],
       icon: <Bot size={15} />,
@@ -137,7 +137,7 @@ export default defineRendererPlugin({
     // 5. Context menus (read-only analysis & image understanding).
     ctx.menus.register('menu.message', {
       id: 'ask-about-message',
-      label: '问 Agent',
+      label: '问 Copilot',
       icon: <Bot size={14} />,
       group: 'agent',
       priority: 20,
@@ -151,7 +151,7 @@ export default defineRendererPlugin({
 
     ctx.menus.register('menu.conversation', {
       id: 'summarize-conversation',
-      label: '用 Agent 总结',
+      label: '用 Copilot 总结',
       icon: <Bot size={14} />,
       group: 'agent',
       priority: 20,
@@ -162,14 +162,14 @@ export default defineRendererPlugin({
           target: 'chat',
           peer: conversation.peer,
           peerTitle: conversation.name,
-          prompt: '看看当前会话最近的聊天记录，按话题速览大家在聊什么，关键消息附上跳转引用。',
+          prompt: '看看当前会话最近的聊天记录，按话题速览大家在聊什么，关键处加上跳转链接。',
         });
       },
     });
 
     ctx.menus.register('menu.image-viewer', {
       id: 'analyze-image',
-      label: '让 Agent 分析图片',
+      label: '用 Copilot 分析图片',
       icon: <Bot size={14} />,
       group: 'agent',
       priority: 20,

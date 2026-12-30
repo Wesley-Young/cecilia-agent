@@ -18,6 +18,12 @@ import { z } from 'zod';
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_MESSAGES_PER_FETCH = 120;
 const MAX_FORWARD_MESSAGES_PER_FETCH = 100;
+const DEEPSEEK_WEB_SEARCH_URL = 'https://api.deepseek.com/v1/tools/search';
+const DEEPSEEK_WEB_FETCH_URL = 'https://api.deepseek.com/v1/tools/fetch';
+const MAX_WEB_SEARCH_QUERY_CHARS = 128;
+const MAX_WEB_FETCH_URL_CHARS = 8_192;
+const DEFAULT_WEB_FETCH_MAX_CHARS = 16_000;
+const MAX_WEB_FETCH_MAX_CHARS = 32_000;
 
 const sceneSchema = z.enum(['friend', 'group', 'dataline']);
 
@@ -524,10 +530,61 @@ function matchesKeyword(query: string | undefined, fields: readonly (string | nu
   );
 }
 
-export function createCeciliaReadOnlyTools(ctx: MainExtensionContext, activePeer?: Peer) {
+export interface CreateCeciliaToolsOptions {
+  /** DeepSeek API key enabling `web_search` and `web_fetch` via `api.deepseek.com/v1/tools/*`. */
+  webToolsApiKey?: string;
+}
+
+async function callDeepSeekWebTool<T>(
+  ctx: MainExtensionContext,
+  endpoint: string,
+  apiKey: string,
+  body: Record<string, unknown>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
+  const response = await ctx.net.fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(body),
+    signal: combinedSignal,
+  });
+
+  const text = await response.text();
+  if (!response.ok) {
+    let detail = text.trim().slice(0, 240);
+    try {
+      const parsed = JSON.parse(text) as { error?: { message?: string }; message?: string };
+      detail = parsed.error?.message || parsed.message || detail;
+    } catch {
+      // Keep raw text snippet.
+    }
+    throw new Error(`DeepSeek 联网接口返回 ${response.status}${detail ? `: ${detail}` : ''}`);
+  }
+
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error('DeepSeek 联网接口返回了无效的 JSON 数据');
+  }
+}
+
+export function createCeciliaReadOnlyTools(
+  ctx: MainExtensionContext,
+  activePeer?: Peer,
+  options: CreateCeciliaToolsOptions = {},
+) {
   const mediaRefs = new Map<string, ReadableMediaTarget>();
   const forwardRefs = new Map<string, string>();
   const nestedCounter: NestedRefCounter = { img: 0, mface: 0, fwd: 0 };
+  const webToolsApiKey = options.webToolsApiKey?.trim() || undefined;
 
   return {
     get_account_info: tool({
@@ -929,6 +986,120 @@ export function createCeciliaReadOnlyTools(ctx: MainExtensionContext, activePeer
         ],
       }),
     }),
+
+    ...(webToolsApiKey
+      ? {
+          web_search: tool({
+            description:
+              '使用 DeepSeek 联网搜索获取实时网页信息（新闻、热梗、资料、文档与事件背景）。支持 site:、-site:、after:、before: 等语法，查询最多 128 字。',
+            inputSchema: z.object({
+              query: z.string().min(1).describe('搜索关键词或查询语句（最多 128 字）'),
+              count: z.number().int().min(1).max(20).optional().describe('返回结果条数，默认 8，最多 20'),
+            }),
+            execute: async ({ query, count = 8 }, { abortSignal }) => {
+              const trimmedQuery = query.trim().slice(0, MAX_WEB_SEARCH_QUERY_CHARS);
+              if (!trimmedQuery) {
+                throw new Error('搜索关键词不能为空。');
+              }
+
+              interface DeepSeekSearchResultItem {
+                title?: string;
+                url?: string;
+                snippet?: string;
+                summary?: string;
+                date?: string | null;
+                site_name?: string;
+                rerank_score?: number;
+              }
+
+              const payload = await callDeepSeekWebTool<{ results?: DeepSeekSearchResultItem[] }>(
+                ctx,
+                DEEPSEEK_WEB_SEARCH_URL,
+                webToolsApiKey,
+                {
+                  type: 'text',
+                  query: trimmedQuery,
+                  count,
+                  need_content: false,
+                },
+                20_000,
+                abortSignal,
+              );
+
+              const items = Array.isArray(payload.results) ? payload.results : [];
+              return {
+                query: trimmedQuery,
+                count: items.length,
+                results: items.map((item) => {
+                  const summary = (item.summary || item.snippet || '').trim().slice(0, 800);
+                  return {
+                    title: item.title?.trim() || '',
+                    url: item.url?.trim() || '',
+                    ...(item.site_name?.trim() ? { siteName: item.site_name.trim() } : {}),
+                    ...(item.date ? { date: item.date } : {}),
+                    summary,
+                  };
+                }),
+              };
+            },
+          }),
+
+          web_fetch: tool({
+            description:
+              '使用 DeepSeek 网页抓取接口读取指定 http/https 链接的正文（返回清洗后的 Markdown），适合解读聊天记录或搜索结果中的文章、博客、文档与项目页面。',
+            inputSchema: z.object({
+              url: z.string().min(1).describe('要读取的 http 或 https 网页链接'),
+              maxChars: z
+                .number()
+                .int()
+                .min(500)
+                .max(MAX_WEB_FETCH_MAX_CHARS)
+                .optional()
+                .describe(`最多返回的正文字符数，默认 ${DEFAULT_WEB_FETCH_MAX_CHARS}，最多 ${MAX_WEB_FETCH_MAX_CHARS}`),
+            }),
+            execute: async ({ url, maxChars = DEFAULT_WEB_FETCH_MAX_CHARS }, { abortSignal }) => {
+              const trimmedUrl = url.trim();
+              if (!trimmedUrl || trimmedUrl.length > MAX_WEB_FETCH_URL_CHARS) {
+                throw new Error('无效的网页链接长度。');
+              }
+
+              let parsedUrl: URL;
+              try {
+                parsedUrl = new URL(trimmedUrl);
+              } catch {
+                throw new Error(`无效的网页链接：${trimmedUrl}`);
+              }
+              if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+                throw new Error('仅支持读取 http 或 https 链接。');
+              }
+              if (parsedUrl.username || parsedUrl.password) {
+                throw new Error('不支持包含认证凭据的链接。');
+              }
+
+              const payload = await callDeepSeekWebTool<{ title?: string; content?: string }>(
+                ctx,
+                DEEPSEEK_WEB_FETCH_URL,
+                webToolsApiKey,
+                { url: parsedUrl.href },
+                25_000,
+                abortSignal,
+              );
+
+              const rawContent = typeof payload.content === 'string' ? payload.content.trim() : '';
+              const truncated = rawContent.length > maxChars;
+              const content = truncated ? rawContent.slice(0, maxChars) : rawContent;
+
+              return {
+                url: parsedUrl.href,
+                title: typeof payload.title === 'string' ? payload.title.trim() : '',
+                totalChars: rawContent.length,
+                truncated,
+                content,
+              };
+            },
+          }),
+        }
+      : {}),
   };
 }
 
@@ -958,6 +1129,12 @@ export function summarizeToolResult(toolName: string, output: unknown): string {
       return `展开 ${String(obj.id ?? '合并转发')} 的 ${String(obj.returned ?? 0)} / ${String(obj.total ?? 0)} 条消息`;
     case 'inspect_image':
       return `已读取${obj.id ? ` ${String(obj.id)}` : '图片'} (${String(obj.mimeType ?? 'image')})`;
+    case 'web_search':
+      return `搜索「${String(obj.query ?? '')}」命中 ${String(obj.count ?? 0)} 条`;
+    case 'web_fetch': {
+      const label = String(obj.title || obj.url || '网页');
+      return `已读取 ${label.length > 36 ? `${label.slice(0, 36)}…` : label}`;
+    }
     default:
       return '已完成';
   }

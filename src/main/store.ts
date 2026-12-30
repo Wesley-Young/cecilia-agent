@@ -9,6 +9,7 @@ import {
   DEFAULT_AGENT_SETTINGS,
   type ProviderConfig,
   type PublicProviderConfig,
+  type UpdateAgentSettingsInput,
   type UpsertProviderInput,
 } from '../types.ts';
 
@@ -18,8 +19,27 @@ import { join } from 'node:path';
 
 const PROVIDERS_KEY = 'providers';
 const SETTINGS_KEY = 'settings';
+const WEB_TOOLS_API_KEY_SECRET = 'deepseek_web_tools_apiKey';
 const FALLBACK_SESSION_PREFIX = 'session:';
 const MAX_SESSIONS = 100;
+
+export function isOfficialDeepSeekUrl(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl.trim());
+    return (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      parsed.hostname.toLowerCase() === 'api.deepseek.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function findReusableDeepSeekProvider(providers: readonly PublicProviderConfig[]): PublicProviderConfig | null {
+  const candidates = providers.filter((p) => p.hasApiKey && isOfficialDeepSeekUrl(p.baseUrl));
+  if (candidates.length === 0) return null;
+  return candidates.find((p) => p.enabled) ?? candidates[0];
+}
 
 function secretKeyForProvider(providerId: string): string {
   const safeId = providerId.replace(/[^\w-]/g, '_');
@@ -100,14 +120,44 @@ export class AgentStore {
       ...DEFAULT_AGENT_SETTINGS,
       ...stored,
       systemPrompt: typeof stored?.systemPrompt === 'string' ? stored.systemPrompt : '',
+      webToolsEnabled: Boolean(stored?.webToolsEnabled),
     };
   }
 
+  async getWebToolsStandaloneApiKey(): Promise<string | undefined> {
+    return this.ctx.secrets.get(WEB_TOOLS_API_KEY_SECRET);
+  }
+
+  /**
+   * Resolves the effective DeepSeek Web Tools API key when enabled:
+   * 1. Dedicated standalone key saved in `ctx.secrets` (if set);
+   * 2. Reused API key from an official `api.deepseek.com` provider (preferring enabled providers).
+   */
+  async resolveWebToolsApiKey(): Promise<string | undefined> {
+    const settings = await this.getSettings();
+    if (!settings.webToolsEnabled) return undefined;
+
+    const standalone = (await this.getWebToolsStandaloneApiKey())?.trim();
+    if (standalone) return standalone;
+
+    const providers = await this.getPublicProviders();
+    const matched = findReusableDeepSeekProvider(providers);
+    if (!matched) return undefined;
+    return (await this.getProviderApiKey(matched.id))?.trim() || undefined;
+  }
+
   async getStateSnapshot(): Promise<AgentStateSnapshot> {
-    const [providers, settings] = await Promise.all([this.getPublicProviders(), this.getSettings()]);
+    const [providers, settings, standaloneKey] = await Promise.all([
+      this.getPublicProviders(),
+      this.getSettings(),
+      this.getWebToolsStandaloneApiKey(),
+    ]);
+    const reusable = findReusableDeepSeekProvider(providers);
     return {
       providers,
       settings,
+      hasWebToolsApiKey: Boolean(standaloneKey && standaloneKey.trim().length > 0),
+      reusableDeepSeekProvider: reusable ? { id: reusable.id, name: reusable.name } : null,
       activeProfileId: this.ctx.account.getActiveProfileId(),
     };
   }
@@ -173,12 +223,24 @@ export class AgentStore {
     return this.getStateSnapshot();
   }
 
-  async updateSettings(patch: Partial<AgentSettings>): Promise<AgentStateSnapshot> {
+  async updateSettings(patch: UpdateAgentSettingsInput): Promise<AgentStateSnapshot> {
+    if (patch.webToolsApiKey !== undefined) {
+      const trimmed = patch.webToolsApiKey.trim();
+      if (trimmed.length > 0) {
+        await this.ctx.secrets.set(WEB_TOOLS_API_KEY_SECRET, trimmed);
+      } else {
+        await this.ctx.secrets.delete(WEB_TOOLS_API_KEY_SECRET);
+      }
+    }
+
+    const { webToolsApiKey: _secret, ...settingsPatch } = patch;
     const current = await this.getSettings();
     const next: AgentSettings = {
       ...current,
-      ...patch,
-      systemPrompt: typeof patch.systemPrompt === 'string' ? patch.systemPrompt : current.systemPrompt,
+      ...settingsPatch,
+      systemPrompt: typeof settingsPatch.systemPrompt === 'string' ? settingsPatch.systemPrompt : current.systemPrompt,
+      webToolsEnabled:
+        typeof settingsPatch.webToolsEnabled === 'boolean' ? settingsPatch.webToolsEnabled : current.webToolsEnabled,
     };
     await this.ctx.storage.global.set(SETTINGS_KEY, next);
     return this.getStateSnapshot();
@@ -255,7 +317,7 @@ export class AgentStore {
     const now = Date.now();
     const session: AgentSession = {
       id: input.id ?? `sess-${randomUUID().slice(0, 10)}`,
-      title: input.title?.trim() || (input.scope === 'chat' ? input.peerTitle || '会话助手' : '新对话'),
+      title: input.title?.trim() || (input.scope === 'chat' ? input.peerTitle || 'Copilot' : '新对话'),
       scope: input.scope,
       peer: input.peer,
       peerTitle: input.peerTitle,
@@ -285,7 +347,7 @@ export class AgentStore {
       scope: 'chat',
       peer,
       peerTitle,
-      title: peerTitle || '会话助手',
+      title: peerTitle || 'Copilot',
     });
   }
 
