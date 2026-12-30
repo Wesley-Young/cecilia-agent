@@ -1,6 +1,6 @@
 import type { MainExtensionContext } from '@acidify/cecilia-plugin-sdk/main';
 import type { Peer, ReadableMediaTarget } from '@acidify/cecilia-plugin-sdk/model';
-import { generateText, type LanguageModel, type ModelMessage, streamText } from 'ai';
+import { generateText, type LanguageModel, type ModelMessage, type SystemModelMessage, streamText } from 'ai';
 
 import {
   type AgentContextSnapshot,
@@ -66,6 +66,99 @@ function formatError(error: unknown): string {
   return '请求失败，请检查模型配置或网络连接。';
 }
 
+function formatLocalMinute(timestampMs: number): string {
+  if (!timestampMs || timestampMs <= 0) return '';
+  const date = new Date(timestampMs);
+  if (Number.isNaN(date.getTime())) return '';
+  const y = date.getFullYear();
+  const mo = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  const h = String(date.getHours()).padStart(2, '0');
+  const mi = String(date.getMinutes()).padStart(2, '0');
+  return `${y}-${mo}-${d} ${h}:${mi}`;
+}
+
+function formatUserPromptForModel(message: Pick<AgentMessage, 'text' | 'createdAt'>): string {
+  const stamp = formatLocalMinute(message.createdAt);
+  return stamp ? `[时间 ${stamp}]\n${message.text}` : message.text;
+}
+
+const ANTHROPIC_EPHEMERAL_CACHE = { type: 'ephemeral' } as const;
+
+function buildSystemForModel(system: string, providerKind: ProviderKind): string | SystemModelMessage {
+  if (providerKind === 'anthropic') {
+    return {
+      role: 'system',
+      content: system,
+      providerOptions: {
+        anthropic: { cacheControl: ANTHROPIC_EPHEMERAL_CACHE },
+      },
+    };
+  }
+  return system;
+}
+
+function isCacheableAnthropicMessage(msg: ModelMessage): boolean {
+  if (typeof msg.content === 'string') {
+    return msg.content.length > 0;
+  }
+  if (!Array.isArray(msg.content) || msg.content.length === 0) {
+    return false;
+  }
+  if (msg.role === 'assistant') {
+    const lastPart = msg.content.at(-1);
+    return Boolean(lastPart && lastPart.type !== 'reasoning');
+  }
+  return true;
+}
+
+function stripAnthropicCacheControl(msg: ModelMessage): ModelMessage {
+  const anthropicOpts = msg.providerOptions?.anthropic;
+  if (!anthropicOpts || typeof anthropicOpts !== 'object' || !('cacheControl' in anthropicOpts)) {
+    return msg;
+  }
+  const { cacheControl: _removed, ...restAnthropic } = anthropicOpts as Record<string, unknown>;
+  const { anthropic: _anthropic, ...restProviders } = msg.providerOptions ?? {};
+  const nextProviderOptions =
+    Object.keys(restAnthropic).length > 0
+      ? { ...restProviders, anthropic: restAnthropic }
+      : Object.keys(restProviders).length > 0
+        ? restProviders
+        : undefined;
+  return {
+    ...msg,
+    providerOptions: nextProviderOptions as ModelMessage['providerOptions'],
+  };
+}
+
+/**
+ * Places a single ephemeral cache breakpoint on the latest cacheable message while clearing older ones,
+ * keeping total Anthropic cache breakpoints at 2 (system + trailing message) across multi-step tool loops.
+ */
+function applyAnthropicCacheControl(messages: readonly ModelMessage[]): ModelMessage[] {
+  const cleaned = messages.map(stripAnthropicCacheControl);
+  for (let i = cleaned.length - 1; i >= 0; i -= 1) {
+    const msg = cleaned[i];
+    if (!isCacheableAnthropicMessage(msg)) continue;
+    const existingAnthropic =
+      msg.providerOptions?.anthropic && typeof msg.providerOptions.anthropic === 'object'
+        ? msg.providerOptions.anthropic
+        : {};
+    cleaned[i] = {
+      ...msg,
+      providerOptions: {
+        ...msg.providerOptions,
+        anthropic: {
+          ...existingAnthropic,
+          cacheControl: ANTHROPIC_EPHEMERAL_CACHE,
+        },
+      },
+    };
+    break;
+  }
+  return cleaned;
+}
+
 function buildSystemPrompt(
   ctx: MainExtensionContext,
   settings: AgentSettings,
@@ -73,12 +166,12 @@ function buildSystemPrompt(
   boundPeerTitle?: string,
 ): string {
   const self = ctx.account.getSnapshot().self;
-  const now = new Date().toLocaleString('zh-CN', { hour12: false });
 
+  // Keep the system prompt free of per-turn dynamic timestamps so provider prompt caches stay intact across turns;
+  // each user message carries its own deterministic `[时间 YYYY-MM-DD HH:mm]` header instead.
   const lines = [
     '你是运行在桌面 QQ 客户端 Cecilia 中的 AI Agent，主要帮用户逛群、追更未读、吃瓜看新闻、翻历史聊天记录和看图。',
     '风格要求：使用自然、利落的简体中文，懂日常聊天与网络语境，直接说重点，不要端着，也不要套用会议纪要或办公公文模板（除非用户主动要求）。',
-    `当前本地时间：${now}`,
   ];
 
   if (self) {
@@ -143,10 +236,16 @@ function estimateModelMessagesTokens(messages: readonly ModelMessage[], system: 
         total += estimateTextTokens(part.toolName) + estimateTextTokens(safeSerialize(part.input));
       } else if (part.type === 'tool-result') {
         const output = part.output;
-        if (output && typeof output === 'object' && 'type' in output && output.type === 'content') {
-          for (const item of output.value) {
-            if (item.type === 'text') total += estimateTextTokens(item.text);
-            else total += 1200;
+        if (output && typeof output === 'object' && 'type' in output) {
+          if (output.type === 'text' && typeof output.value === 'string') {
+            total += estimateTextTokens(output.value);
+          } else if (output.type === 'content' && Array.isArray(output.value)) {
+            for (const item of output.value) {
+              if (item.type === 'text') total += estimateTextTokens(item.text);
+              else total += 1200;
+            }
+          } else {
+            total += estimateTextTokens(safeSerialize(output));
           }
         } else {
           total += estimateTextTokens(safeSerialize(output));
@@ -200,7 +299,9 @@ function formatModelMessagesForCompaction(messages: readonly ModelMessage[]): st
         chunks.push(`调用工具 ${part.toolName}(${safeSerialize(part.input).slice(0, 400)})`);
       } else if (part.type === 'tool-result') {
         const output = part.output;
-        if (output && typeof output === 'object' && 'type' in output && output.type === 'content') {
+        if (output && typeof output === 'object' && 'type' in output && output.type === 'text') {
+          chunks.push(`${part.toolName} 返回:\n${output.value.slice(0, 6000)}`);
+        } else if (output && typeof output === 'object' && 'type' in output && output.type === 'content') {
           const textBits = output.value
             .map((item) => (item.type === 'text' ? item.text : '[图片]'))
             .join(' ')
@@ -263,13 +364,14 @@ async function buildCurrentUserMessage(
   currentUserMessage: AgentMessage,
   abortSignal: AbortSignal,
 ): Promise<ModelMessage> {
+  const formattedText = formatUserPromptForModel(currentUserMessage);
   const attachments = currentUserMessage.attachments ?? [];
   if (attachments.length === 0) {
-    return { role: 'user', content: currentUserMessage.text };
+    return { role: 'user', content: formattedText };
   }
 
   const contentParts: Array<{ type: 'text'; text: string } | { type: 'image'; image: Uint8Array; mediaType: string }> =
-    [{ type: 'text', text: currentUserMessage.text }];
+    [{ type: 'text', text: formattedText }];
 
   for (const attachment of attachments) {
     const target = toMediaTarget(attachment);
@@ -309,7 +411,7 @@ function composeModelMessages(
   for (const item of history) {
     if (item.role === 'user') {
       if (item.text.trim()) {
-        messages.push({ role: 'user', content: item.text });
+        messages.push({ role: 'user', content: formatUserPromptForModel(item) });
       }
     } else if (item.role === 'assistant' && item.text.trim()) {
       messages.push({ role: 'assistant', content: item.text });
@@ -952,7 +1054,7 @@ export class AgentRunner {
 
         const result = streamText({
           model,
-          system,
+          system: buildSystemForModel(system, provider.kind),
           messages: attemptMessages,
           tools,
           stopWhen: [],
@@ -967,36 +1069,42 @@ export class AgentRunner {
             const currentOccupancy =
               lastInput !== undefined ? lastInput + lastOutput : estimateModelMessagesTokens(stepMessages, system);
 
+            let nextMessages: ModelMessage[] | undefined;
+
             if (
-              currentOccupancy < CONTEXT_COMPACT_THRESHOLD ||
-              stepMessages.length < 4 ||
-              stepNumber <= lastCompactedStep
+              currentOccupancy >= CONTEXT_COMPACT_THRESHOLD &&
+              stepMessages.length >= 4 &&
+              stepNumber > lastCompactedStep
             ) {
-              return undefined;
+              lastCompactedStep = stepNumber;
+              batcher.flush();
+              updateContext({ usedTokens: currentOccupancy, compacting: true });
+              const transcript = formatModelMessagesForCompaction(stepMessages);
+              const summary = await summarizeForCompaction({
+                model,
+                providerKind: provider.kind,
+                transcript,
+                abortSignal: controller.signal,
+              });
+              const compactedMessages: ModelMessage[] = [
+                { role: 'user', content: formatUserPromptForModel(userMessage) },
+                { role: 'assistant', content: `[前序工作记忆摘要]\n${summary}` },
+                {
+                  role: 'user',
+                  content:
+                    '以上是已压缩的前序查询结果与上下文摘要，请基于这些信息继续完成回答；如需核对细节可继续调用工具。',
+                },
+              ];
+              const afterTokens = estimateModelMessagesTokens(compactedMessages, system);
+              recordCompaction(currentOccupancy, afterTokens);
+              nextMessages = compactedMessages;
             }
 
-            lastCompactedStep = stepNumber;
-            batcher.flush();
-            updateContext({ usedTokens: currentOccupancy, compacting: true });
-            const transcript = formatModelMessagesForCompaction(stepMessages);
-            const summary = await summarizeForCompaction({
-              model,
-              providerKind: provider.kind,
-              transcript,
-              abortSignal: controller.signal,
-            });
-            const compactedMessages: ModelMessage[] = [
-              { role: 'user', content: userMessage.text },
-              { role: 'assistant', content: `[前序工作记忆摘要]\n${summary}` },
-              {
-                role: 'user',
-                content:
-                  '以上是已压缩的前序查询结果与上下文摘要，请基于这些信息继续完成回答；如需核对细节可继续调用工具。',
-              },
-            ];
-            const afterTokens = estimateModelMessagesTokens(compactedMessages, system);
-            recordCompaction(currentOccupancy, afterTokens);
-            return { messages: compactedMessages };
+            if (provider.kind === 'anthropic') {
+              return { messages: applyAnthropicCacheControl(nextMessages ?? stepMessages) };
+            }
+
+            return nextMessages ? { messages: nextMessages } : undefined;
           },
         });
 

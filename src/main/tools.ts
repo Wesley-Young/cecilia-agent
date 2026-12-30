@@ -1,9 +1,11 @@
 import type { MainExtensionContext } from '@acidify/cecilia-plugin-sdk/main';
 import {
   type ChatMessage,
+  type ForwardedMessage,
   friendName,
   groupName,
   type MessageReaction,
+  type MessageSearchHit,
   memberName,
   type Peer,
   type ReadableMediaTarget,
@@ -35,16 +37,29 @@ const SHORT_MEDIA_REF_RE = /^(img|mface)-(\d+)-(\d+)$/;
 const FULL_FORWARD_REF_RE = /^(friend|group|dataline)-(\d+)-fwd-(\d+)-(\d+)$/;
 const SHORT_FORWARD_REF_RE = /^fwd-(\d+)-(\d+)$/;
 
-function formatTimestamp(unixSeconds: number): string {
-  if (!unixSeconds || unixSeconds <= 0) return '未知时间';
+function splitTimestamp(unixSeconds: number): { date: string; clock: string } {
+  if (!unixSeconds || unixSeconds <= 0) return { date: '未知日期', clock: '' };
   const date = new Date(unixSeconds * 1000);
-  if (Number.isNaN(date.getTime())) return '未知时间';
+  if (Number.isNaN(date.getTime())) return { date: '未知日期', clock: '' };
   const y = date.getFullYear();
   const mo = String(date.getMonth() + 1).padStart(2, '0');
   const d = String(date.getDate()).padStart(2, '0');
   const h = String(date.getHours()).padStart(2, '0');
   const mi = String(date.getMinutes()).padStart(2, '0');
-  return `${y}-${mo}-${d} ${h}:${mi}`;
+  return { date: `${y}-${mo}-${d}`, clock: `${h}:${mi}` };
+}
+
+function formatTimestamp(unixSeconds: number): string {
+  const { date, clock } = splitTimestamp(unixSeconds);
+  return clock ? `${date} ${clock}` : '未知时间';
+}
+
+function sanitizeInlineName(raw: string | undefined, fallback: string): string {
+  const cleaned = (raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || fallback;
 }
 
 function isJsonRecord(value: unknown): value is Record<string, unknown> {
@@ -250,6 +265,10 @@ interface FormatSegmentOptions {
   forwardRefs?: Map<string, string>;
   /** Present when formatting segments inside an expanded forward bundle (no outer peer/seq). */
   nestedCounter?: NestedRefCounter;
+  /** Message seqs already present in the current formatted batch (used to skip redundant reply previews). */
+  batchSeqs?: ReadonlySet<number>;
+  /** Resolved unique speaker labels for UINs in the current batch (used for mentions and replies). */
+  speakerLabels?: ReadonlyMap<number, string>;
   inReplyPreview?: boolean;
 }
 
@@ -264,16 +283,36 @@ export function formatSegmentsForModel(segments: readonly Segment[], options: Fo
       case 'text':
         parts.push(seg.text);
         break;
-      case 'mention':
-        parts.push(seg.uin === null ? '@全体成员' : `${seg.name}(${seg.uin})`);
+      case 'mention': {
+        if (seg.uin === null) {
+          parts.push('@全体成员');
+          break;
+        }
+        const knownLabel = options.speakerLabels?.get(seg.uin);
+        if (knownLabel) {
+          parts.push(`@${knownLabel}`);
+        } else {
+          const cleanName = sanitizeInlineName(seg.name.replace(/^@/, ''), String(seg.uin));
+          parts.push(`@${cleanName}(${seg.uin})`);
+        }
         break;
+      }
       case 'face':
         parts.push(seg.summary || `[表情:${seg.faceId}]`);
         break;
       case 'reply': {
-        const sender = seg.senderName ? `${seg.senderName}(${seg.senderUin})` : String(seg.senderUin);
+        if (!options.inReplyPreview && options.batchSeqs?.has(seg.seq)) {
+          parts.push(`[回复 #${seg.seq}] `);
+          break;
+        }
+        const knownLabel = options.speakerLabels?.get(seg.senderUin);
+        const sender =
+          knownLabel ??
+          (seg.senderName
+            ? `${sanitizeInlineName(seg.senderName, String(seg.senderUin))}(${seg.senderUin})`
+            : String(seg.senderUin));
         const preview = formatSegmentsForModel(seg.segments, { inReplyPreview: true }).slice(0, 80);
-        parts.push(`[回复 seq=${seg.seq} ${sender}: ${preview}] `);
+        parts.push(`[回复 #${seg.seq} ${sender}: ${preview}] `);
         break;
       }
       case 'image': {
@@ -403,33 +442,345 @@ export function formatSegmentsForModel(segments: readonly Segment[], options: Fo
   return parts.join('').trim();
 }
 
-function formatMessageRecord(
-  msg: ChatMessage,
-  activePeer: Peer | undefined,
-  mediaRefs: Map<string, ReadableMediaTarget>,
-  forwardRefs: Map<string, string>,
-) {
-  const reactions = formatReactionsForModel(msg.reactions);
-  return {
-    seq: msg.seq,
-    time: formatTimestamp(msg.time),
-    senderUin: msg.sender.uin,
-    senderName: msg.sender.name || String(msg.sender.uin),
-    outgoing: msg.outgoing,
-    status: msg.status,
-    content:
+const RESERVED_SELF_LABEL = '我';
+
+interface SpeakerEntry {
+  uin: number;
+  name: string;
+  isSelf: boolean;
+}
+
+interface ResolvedBatchSpeakers {
+  /** Maps `uin` -> unique inline label used on message lines, mentions, and replies. */
+  labels: Map<number, string>;
+  /** Compact header legend line, e.g. `发言人: 张三#6789=123456789, 张三#4321=987654321, 我(小王)=10001`. */
+  headerLine: string | null;
+}
+
+/**
+ * Computes the minimal UIN tail length (at least 4 digits) that makes every colliding UIN distinct.
+ */
+function findUniqueUinSuffixLen(uins: readonly number[]): number {
+  const strs = uins.map(String);
+  const maxLen = strs.reduce((acc, s) => Math.max(acc, s.length), 4);
+  for (let len = 4; len <= maxLen; len += 1) {
+    const tails = new Set(strs.map((s) => s.slice(-len)));
+    if (tails.size === strs.length) return len;
+  }
+  return maxLen;
+}
+
+/**
+ * Tracks speaker names seen across a single agent run so duplicate display names are disambiguated
+ * deterministically by UIN suffix (e.g. `张三#6789` vs `张三#4321`) both within a batch and across pages.
+ * The label `我` is always reserved for the current account to prevent spoofing by other members.
+ */
+class SpeakerRegistry {
+  private readonly selfUin?: number;
+  private readonly knownNameToUins = new Map<string, Set<number>>();
+
+  constructor(selfUin?: number) {
+    this.selfUin = selfUin;
+  }
+
+  resolveForBatch(
+    items: readonly { sender: { uin: number; name?: string }; outgoing: boolean }[],
+  ): ResolvedBatchSpeakers {
+    const batchSpeakers = new Map<number, SpeakerEntry>();
+
+    for (const item of items) {
+      const uin = item.sender.uin;
+      if (!uin || uin <= 0) continue;
+      const isSelf = Boolean(item.outgoing || (this.selfUin !== undefined && uin === this.selfUin));
+      const cleanName = sanitizeInlineName(item.sender.name, String(uin));
+      const existing = batchSpeakers.get(uin);
+      if (existing) {
+        if (item.sender.name?.trim()) existing.name = cleanName;
+        if (isSelf) existing.isSelf = true;
+      } else {
+        batchSpeakers.set(uin, { uin, name: cleanName, isSelf });
+      }
+    }
+
+    for (const entry of batchSpeakers.values()) {
+      if (entry.isSelf) continue;
+      let set = this.knownNameToUins.get(entry.name);
+      if (!set) {
+        set = new Set<number>();
+        this.knownNameToUins.set(entry.name, set);
+      }
+      set.add(entry.uin);
+    }
+
+    const labels = new Map<number, string>();
+    const usedLabels = new Set<string>([RESERVED_SELF_LABEL]);
+    const rawNonSelfNames = new Set<string>();
+    for (const entry of batchSpeakers.values()) {
+      if (!entry.isSelf) rawNonSelfNames.add(entry.name);
+    }
+
+    const headerParts: string[] = [];
+
+    // First pass: assign self and non-colliding names.
+    const colliding: SpeakerEntry[] = [];
+    for (const entry of batchSpeakers.values()) {
+      if (entry.isSelf) {
+        labels.set(entry.uin, RESERVED_SELF_LABEL);
+        continue;
+      }
+      const seenUins = this.knownNameToUins.get(entry.name);
+      const hasCollision = entry.name === RESERVED_SELF_LABEL || (seenUins !== undefined && seenUins.size > 1);
+      if (hasCollision) {
+        colliding.push(entry);
+      } else {
+        labels.set(entry.uin, entry.name);
+        usedLabels.add(entry.name);
+      }
+    }
+
+    // Second pass: deterministically disambiguate colliding names with minimal unique UIN suffix.
+    for (const entry of colliding) {
+      const seenUins = Array.from(this.knownNameToUins.get(entry.name) ?? [entry.uin]);
+      const uinStr = String(entry.uin);
+      let suffixLen = seenUins.length > 1 ? findUniqueUinSuffixLen(seenUins) : 4;
+      let candidate = `${entry.name}#${uinStr.slice(-suffixLen)}`;
+      while ((usedLabels.has(candidate) || rawNonSelfNames.has(candidate)) && suffixLen < uinStr.length) {
+        suffixLen += 1;
+        candidate = `${entry.name}#${uinStr.slice(-suffixLen)}`;
+      }
+      if (usedLabels.has(candidate)) {
+        candidate = `${entry.name}(${uinStr})`;
+      }
+      labels.set(entry.uin, candidate);
+      usedLabels.add(candidate);
+    }
+
+    for (const entry of batchSpeakers.values()) {
+      const label = labels.get(entry.uin);
+      if (!label) continue;
+      if (entry.isSelf) {
+        const alias =
+          entry.name && entry.name !== String(entry.uin) && entry.name !== RESERVED_SELF_LABEL ? `(${entry.name})` : '';
+        headerParts.push(`${RESERVED_SELF_LABEL}${alias}=${entry.uin}`);
+      } else {
+        headerParts.push(`${label}=${entry.uin}`);
+      }
+    }
+
+    return {
+      labels,
+      headerLine: headerParts.length > 0 ? `发言人: ${headerParts.join(', ')}` : null,
+    };
+  }
+}
+
+function formatMessageStatusPrefix(status: ChatMessage['status']): string {
+  switch (status) {
+    case 'sending':
+      return '[发送中] ';
+    case 'failed':
+      return '[发送失败] ';
+    default:
+      return '';
+  }
+}
+
+function formatCompactMessageLines(
+  messages: readonly ChatMessage[],
+  options: {
+    activePeer: Peer | undefined;
+    mediaRefs: Map<string, ReadableMediaTarget>;
+    forwardRefs: Map<string, string>;
+    speakerLabels: ReadonlyMap<number, string>;
+  },
+): string[] {
+  if (messages.length === 0) return ['(无消息)'];
+
+  const batchSeqs = new Set<number>();
+  for (const msg of messages) {
+    if (msg.seq !== null && msg.seq > 0) batchSeqs.add(msg.seq);
+  }
+
+  const lines: string[] = [];
+  let currentDate = '';
+
+  for (const msg of messages) {
+    const { date, clock } = splitTimestamp(msg.time);
+    if (date !== currentDate) {
+      if (lines.length > 0) lines.push('');
+      lines.push(`[${date}]`);
+      currentDate = date;
+    }
+
+    const seqTag = msg.seq !== null ? `#${msg.seq}` : `#local${msg.id}`;
+    const speaker =
+      (msg.sender.uin > 0 ? options.speakerLabels.get(msg.sender.uin) : undefined) ??
+      (msg.outgoing ? RESERVED_SELF_LABEL : sanitizeInlineName(msg.sender.name, String(msg.sender.uin || '系统')));
+
+    const body =
       msg.status === 'recalled'
         ? '[消息已撤回]'
         : formatSegmentsForModel(msg.segments, {
             peer: msg.peer,
             seq: msg.seq,
             messageId: msg.id,
-            activePeer,
-            mediaRefs,
-            forwardRefs,
-          }),
-    ...(reactions ? { reactions } : {}),
-  };
+            activePeer: options.activePeer,
+            mediaRefs: options.mediaRefs,
+            forwardRefs: options.forwardRefs,
+            batchSeqs,
+            speakerLabels: options.speakerLabels,
+          });
+
+    const statusPrefix = formatMessageStatusPrefix(msg.status);
+    const reactions = formatReactionsForModel(msg.reactions);
+    const reactionSuffix = reactions ? ` {${reactions.join(', ')}}` : '';
+    const timePart = clock ? ` ${clock}` : '';
+    lines.push(`${seqTag}${timePart} ${speaker}: ${statusPrefix}${body}${reactionSuffix}`);
+  }
+
+  return lines;
+}
+
+function formatCompactSearchHits(
+  hits: readonly (MessageSearchHit & { conversationName: string })[],
+  options: {
+    activePeer: Peer | undefined;
+    mediaRefs: Map<string, ReadableMediaTarget>;
+    forwardRefs: Map<string, string>;
+    speakers: ResolvedBatchSpeakers;
+    indexing: boolean;
+    hasMore: boolean;
+  },
+): string {
+  const header = `搜索命中: ${hits.length}条 | hasMore=${options.hasMore}${options.indexing ? ' | indexing=true(本地索引构建中)' : ''}`;
+  const lines: string[] = [header];
+  if (options.speakers.headerLine) {
+    lines.push(options.speakers.headerLine);
+  }
+  if (hits.length === 0) {
+    lines.push('', '(无命中消息)');
+    return lines.join('\n');
+  }
+
+  // Group hits by conversation while preserving order of first appearance.
+  const groups = new Map<
+    string,
+    { peer: Peer; name: string; items: (MessageSearchHit & { conversationName: string })[] }
+  >();
+  for (const hit of hits) {
+    const key = `${hit.peer.scene}/${hit.peer.uin}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { peer: hit.peer, name: hit.conversationName, items: [] };
+      groups.set(key, group);
+    }
+    group.items.push(hit);
+  }
+
+  for (const group of groups.values()) {
+    lines.push('', `## ${group.name} (${group.peer.scene}/${group.peer.uin})`);
+    const batchSeqs = new Set<number>(group.items.map((h) => h.seq).filter((s) => s > 0));
+    let currentDate = '';
+
+    for (const item of group.items) {
+      const { date, clock } = splitTimestamp(item.time);
+      if (date !== currentDate) {
+        lines.push(`[${date}]`);
+        currentDate = date;
+      }
+      const speaker =
+        (item.sender.uin > 0 ? options.speakers.labels.get(item.sender.uin) : undefined) ??
+        (item.outgoing ? RESERVED_SELF_LABEL : sanitizeInlineName(item.sender.name, String(item.sender.uin || '系统')));
+      const content =
+        formatSegmentsForModel(item.segments, {
+          peer: item.peer,
+          seq: item.seq,
+          messageId: item.id,
+          activePeer: options.activePeer,
+          mediaRefs: options.mediaRefs,
+          forwardRefs: options.forwardRefs,
+          batchSeqs,
+          speakerLabels: options.speakers.labels,
+        }) || item.text;
+      const timePart = clock ? ` ${clock}` : '';
+      lines.push(`#${item.seq}${timePart} ${speaker}: ${content}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+function resolveForwardSenderLabels(items: readonly ForwardedMessage[]): string[] {
+  // ForwardedMessage does not expose sender UIN; use distinct non-empty avatarUrl values to detect same-name speakers.
+  const avatarsByName = new Map<string, string[]>();
+  const rawNames = items.map((item) => sanitizeInlineName(item.senderName, 'QQ用户'));
+
+  for (let i = 0; i < items.length; i += 1) {
+    const name = rawNames[i];
+    const avatar = items[i].avatarUrl?.trim() || '';
+    if (!avatar) continue;
+    let list = avatarsByName.get(name);
+    if (!list) {
+      list = [];
+      avatarsByName.set(name, list);
+    }
+    if (!list.includes(avatar)) list.push(avatar);
+  }
+
+  return items.map((item, idx) => {
+    const name = rawNames[idx];
+    const avatars = avatarsByName.get(name);
+    if (!avatars || avatars.length <= 1) return name;
+    const avatar = item.avatarUrl?.trim() || '';
+    const slot = avatar ? avatars.indexOf(avatar) : -1;
+    return slot >= 0 ? `${name}#${slot + 1}` : name;
+  });
+}
+
+function formatCompactForwardMessages(
+  items: readonly ForwardedMessage[],
+  options: {
+    id: string;
+    total: number;
+    offset: number;
+    hasMore: boolean;
+    nextOffset: number | null;
+    activePeer: Peer | undefined;
+    mediaRefs: Map<string, ReadableMediaTarget>;
+    forwardRefs: Map<string, string>;
+    nestedCounter: NestedRefCounter;
+  },
+): string {
+  const header = `合并转发 ${options.id} | ${items.length}/${options.total}条 (offset=${options.offset})${
+    options.hasMore && options.nextOffset !== null ? ` | nextOffset=${options.nextOffset}` : ''
+  }`;
+  if (items.length === 0) return `${header}\n\n(无消息)`;
+
+  const senderLabels = resolveForwardSenderLabels(items);
+  const batchSeqs = new Set<number>(items.map((m) => m.seq).filter((s) => s > 0));
+  const lines: string[] = [header];
+  let currentDate = '';
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const { date, clock } = splitTimestamp(item.time);
+    if (date !== currentDate) {
+      lines.push('', `[${date}]`);
+      currentDate = date;
+    }
+    const indexTag = `#${options.offset + i + 1}${item.seq > 0 ? `(seq=${item.seq})` : ''}`;
+    const content = formatSegmentsForModel(item.segments, {
+      activePeer: options.activePeer,
+      mediaRefs: options.mediaRefs,
+      forwardRefs: options.forwardRefs,
+      nestedCounter: options.nestedCounter,
+      batchSeqs,
+    });
+    const timePart = clock ? ` ${clock}` : '';
+    lines.push(`${indexTag}${timePart} ${senderLabels[i]}: ${content}`);
+  }
+
+  return lines.join('\n');
 }
 
 async function resolveForwardRefFromStore(
@@ -584,6 +935,7 @@ export function createCeciliaReadOnlyTools(
   const mediaRefs = new Map<string, ReadableMediaTarget>();
   const forwardRefs = new Map<string, string>();
   const nestedCounter: NestedRefCounter = { img: 0, mface: 0, fwd: 0 };
+  const speakerRegistry = new SpeakerRegistry(ctx.account.getSnapshot().self?.uin);
   const webToolsApiKey = options.webToolsApiKey?.trim() || undefined;
 
   return {
@@ -620,22 +972,31 @@ export function createCeciliaReadOnlyTools(
           .filter((conv) => matchesKeyword(query, [conv.name, conv.peer.uin, conv.summary]))
           .slice(0, limit);
 
+        const lines: string[] = [`会话列表 (${filtered.length}个)`];
+        if (filtered.length === 0) {
+          lines.push('(无匹配会话)');
+        } else {
+          for (const conv of filtered) {
+            const flags: string[] = [];
+            if (conv.unread > 0) flags.push(`未读:${conv.unread}`);
+            if (conv.pinned) flags.push('置顶');
+            if (conv.muted) flags.push('免打扰');
+            if (conv.atMeSeq) flags.push(`@我:#${conv.atMeSeq}`);
+            if (conv.replyMeSeq) flags.push(`回复我:#${conv.replyMeSeq}`);
+            const flagStr = flags.length > 0 ? ` [${flags.join(' ')}]` : '';
+            const summaryStr = conv.summary ? ` | ${conv.summary}` : '';
+            lines.push(
+              `- ${conv.peer.scene}/${conv.peer.uin} ${sanitizeInlineName(conv.name, String(conv.peer.uin))}${flagStr} | ${formatTimestamp(conv.time)}${summaryStr}`,
+            );
+          }
+        }
+
         return {
           totalMatched: filtered.length,
-          conversations: filtered.map((conv) => ({
-            scene: conv.peer.scene,
-            uin: conv.peer.uin,
-            name: conv.name,
-            unread: conv.unread,
-            pinned: conv.pinned,
-            muted: conv.muted,
-            atMeSeq: conv.atMeSeq || undefined,
-            replyMeSeq: conv.replyMeSeq || undefined,
-            lastTime: formatTimestamp(conv.time),
-            summary: conv.summary,
-          })),
+          formatted: lines.join('\n'),
         };
       },
+      toModelOutput: ({ output }) => ({ type: 'text', value: output.formatted }),
     }),
 
     get_recent_messages: tool({
@@ -681,15 +1042,29 @@ export function createCeciliaReadOnlyTools(
 
         const trimmed = collected.slice(-limit);
         const conv = await ctx.chat.getConversation(target, abortSignal);
+        const conversationName = sanitizeInlineName(conv?.name, String(target.uin));
+        const speakers = speakerRegistry.resolveForBatch(trimmed);
+        const bodyLines = formatCompactMessageLines(trimmed, {
+          activePeer,
+          mediaRefs,
+          forwardRefs,
+          speakerLabels: speakers.labels,
+        });
+
+        const headerLines = [
+          `会话: ${conversationName} (${target.scene}/${target.uin}) | ${trimmed.length}条 | hasMore=${hasMore}${
+            nextCursor !== null ? ` nextCursor=${nextCursor}` : ''
+          }`,
+        ];
+        if (speakers.headerLine) headerLines.push(speakers.headerLine);
+
         return {
-          peer: target,
-          conversationName: conv?.name ?? String(target.uin),
+          conversationName,
           count: trimmed.length,
-          hasMore,
-          nextCursor,
-          messages: trimmed.map((msg) => formatMessageRecord(msg, activePeer, mediaRefs, forwardRefs)),
+          formatted: `${headerLines.join('\n')}\n\n${bodyLines.join('\n')}`,
         };
       },
+      toModelOutput: ({ output }) => ({ type: 'text', value: output.formatted }),
     }),
 
     get_messages_around: tool({
@@ -705,14 +1080,26 @@ export function createCeciliaReadOnlyTools(
           throw new Error('缺少会话标识（scene 与 uin）。');
         }
         const page = await ctx.chat.getMessagesAround(target, seq, { signal: abortSignal });
+        const speakers = speakerRegistry.resolveForBatch(page.messages);
+        const bodyLines = formatCompactMessageLines(page.messages, {
+          activePeer,
+          mediaRefs,
+          forwardRefs,
+          speakerLabels: speakers.labels,
+        });
+
+        const headerLines = [
+          `会话: ${target.scene}/${target.uin} | 锚点=#${seq} | ${page.messages.length}条 | hasOlder=${page.hasOlder} hasNewer=${page.hasNewer}`,
+        ];
+        if (speakers.headerLine) headerLines.push(speakers.headerLine);
+
         return {
-          peer: target,
           targetSeq: seq,
-          hasOlder: page.hasOlder,
-          hasNewer: page.hasNewer,
-          messages: page.messages.map((msg) => formatMessageRecord(msg, activePeer, mediaRefs, forwardRefs)),
+          count: page.messages.length,
+          formatted: `${headerLines.join('\n')}\n\n${bodyLines.join('\n')}`,
         };
       },
+      toModelOutput: ({ output }) => ({ type: 'text', value: output.formatted }),
     }),
 
     search_messages: tool({
@@ -760,40 +1147,34 @@ export function createCeciliaReadOnlyTools(
           const cached = convCache.get(key);
           if (cached !== undefined) return cached;
           const conv = await ctx.chat.getConversation(target, abortSignal);
-          const name = conv?.name ?? String(target.uin);
+          const name = sanitizeInlineName(conv?.name, String(target.uin));
           convCache.set(key, name);
           return name;
         };
 
-        const hits = await Promise.all(
+        const enriched = await Promise.all(
           page.items.map(async (item) => ({
-            scene: item.peer.scene,
-            uin: item.peer.uin,
+            ...item,
             conversationName: await resolveConvName(item.peer),
-            seq: item.seq,
-            time: formatTimestamp(item.time),
-            senderUin: item.sender.uin,
-            senderName: item.sender.name || String(item.sender.uin),
-            outgoing: item.outgoing,
-            content:
-              formatSegmentsForModel(item.segments, {
-                peer: item.peer,
-                seq: item.seq,
-                messageId: item.id,
-                activePeer,
-                mediaRefs,
-                forwardRefs,
-              }) || item.text,
           })),
         );
 
-        return {
+        const speakers = speakerRegistry.resolveForBatch(enriched);
+        const formatted = formatCompactSearchHits(enriched, {
+          activePeer,
+          mediaRefs,
+          forwardRefs,
+          speakers,
           indexing: page.indexing,
-          count: hits.length,
           hasMore: Boolean(page.nextCursor),
-          hits,
+        });
+
+        return {
+          count: enriched.length,
+          formatted,
         };
       },
+      toModelOutput: ({ output }) => ({ type: 'text', value: output.formatted }),
     }),
 
     list_friends: tool({
@@ -807,19 +1188,28 @@ export function createCeciliaReadOnlyTools(
         const filtered = friends
           .filter((f) => matchesKeyword(query, [f.remark, f.nickname, f.uin, f.qid, f.category]))
           .slice(0, limit);
+
+        const lines: string[] = [`好友 (${filtered.length}/${friends.length})`];
+        if (filtered.length === 0) {
+          lines.push('(无匹配好友)');
+        } else {
+          for (const f of filtered) {
+            const display = sanitizeInlineName(friendName(f), String(f.uin));
+            const nick = sanitizeInlineName(f.nickname, '');
+            const nickSuffix = f.remark && nick && nick !== display ? ` (昵称:${nick})` : '';
+            const catSuffix = f.category ? ` [${f.category}]` : '';
+            const starSuffix = f.specialCare ? ' ★特别关心' : '';
+            lines.push(`- ${display}${nickSuffix}=${f.uin}${catSuffix}${starSuffix}`);
+          }
+        }
+
         return {
           total: friends.length,
           returned: filtered.length,
-          friends: filtered.map((f) => ({
-            uin: f.uin,
-            displayName: friendName(f),
-            nickname: f.nickname,
-            remark: f.remark || undefined,
-            category: f.category || undefined,
-            specialCare: f.specialCare || undefined,
-          })),
+          formatted: lines.join('\n'),
         };
       },
+      toModelOutput: ({ output }) => ({ type: 'text', value: output.formatted }),
     }),
 
     list_groups: tool({
@@ -831,20 +1221,28 @@ export function createCeciliaReadOnlyTools(
       execute: async ({ query, limit = 30 }, { abortSignal }) => {
         const groups = await ctx.contacts.listGroups(abortSignal);
         const filtered = groups.filter((g) => matchesKeyword(query, [g.name, g.remark, g.uin])).slice(0, limit);
+
+        const lines: string[] = [`群聊 (${filtered.length}/${groups.length})`];
+        if (filtered.length === 0) {
+          lines.push('(无匹配群聊)');
+        } else {
+          for (const g of filtered) {
+            const display = sanitizeInlineName(groupName(g), String(g.uin));
+            const orig = sanitizeInlineName(g.name, '');
+            const origSuffix = g.remark && orig && orig !== display ? ` (原名:${orig})` : '';
+            const maskSuffix = g.msgMask && g.msgMask !== 'receive' ? `, ${g.msgMask}` : '';
+            const ann = g.announcement ? ` | 公告: ${g.announcement.replace(/\s+/g, ' ').slice(0, 120)}` : '';
+            lines.push(`- ${display}${origSuffix}=${g.uin} (${g.memberCount}人${maskSuffix})${ann}`);
+          }
+        }
+
         return {
           total: groups.length,
           returned: filtered.length,
-          groups: filtered.map((g) => ({
-            uin: g.uin,
-            displayName: groupName(g),
-            name: g.name,
-            remark: g.remark || undefined,
-            memberCount: g.memberCount,
-            msgMask: g.msgMask,
-            announcement: g.announcement ? g.announcement.slice(0, 120) : undefined,
-          })),
+          formatted: lines.join('\n'),
         };
       },
+      toModelOutput: ({ output }) => ({ type: 'text', value: output.formatted }),
     }),
 
     get_group_members: tool({
@@ -863,22 +1261,29 @@ export function createCeciliaReadOnlyTools(
         const filtered = members
           .filter((m) => matchesKeyword(query, [m.card, m.nickname, m.uin, m.title, m.role]))
           .slice(0, limit);
+
+        const lines: string[] = [`群 ${targetGroupUin} 成员 (${filtered.length}/${members.length})`];
+        if (filtered.length === 0) {
+          lines.push('(无匹配成员)');
+        } else {
+          for (const m of filtered) {
+            const display = sanitizeInlineName(memberName(m), String(m.uin));
+            const nick = sanitizeInlineName(m.nickname, '');
+            const nickSuffix = m.card && nick && nick !== display ? ` (昵称:${nick})` : '';
+            const roleSuffix = m.role && m.role !== 'member' ? ` [${m.role}]` : '';
+            const titleSuffix = m.title ? ` <${sanitizeInlineName(m.title, '')}>` : '';
+            const spokeSuffix = m.lastSpokeAt > 0 ? ` 活跃:${formatTimestamp(m.lastSpokeAt)}` : '';
+            lines.push(`- ${display}${nickSuffix}=${m.uin}${roleSuffix}${titleSuffix} Lv.${m.level}${spokeSuffix}`);
+          }
+        }
+
         return {
-          groupUin: targetGroupUin,
           totalMembers: members.length,
           returned: filtered.length,
-          members: filtered.map((m) => ({
-            uin: m.uin,
-            displayName: memberName(m),
-            card: m.card || undefined,
-            nickname: m.nickname,
-            role: m.role,
-            title: m.title || undefined,
-            level: m.level,
-            lastSpokeAt: formatTimestamp(m.lastSpokeAt),
-          })),
+          formatted: lines.join('\n'),
         };
       },
+      toModelOutput: ({ output }) => ({ type: 'text', value: output.formatted }),
     }),
 
     expand_forward: tool({
@@ -909,28 +1314,28 @@ export function createCeciliaReadOnlyTools(
         const all = await ctx.chat.getForwardedMessages(resId, abortSignal);
         const slice = all.slice(offset, offset + limit);
         const hasMore = offset + slice.length < all.length;
+        const nextOffset = hasMore ? offset + slice.length : null;
+
+        const formatted = formatCompactForwardMessages(slice, {
+          id: trimmedId,
+          total: all.length,
+          offset,
+          hasMore,
+          nextOffset,
+          activePeer,
+          mediaRefs,
+          forwardRefs,
+          nestedCounter,
+        });
 
         return {
           id: trimmedId,
           total: all.length,
-          offset,
           returned: slice.length,
-          hasMore,
-          nextOffset: hasMore ? offset + slice.length : null,
-          messages: slice.map((item, idx) => ({
-            index: offset + idx + 1,
-            ...(item.seq > 0 ? { seq: item.seq } : {}),
-            time: formatTimestamp(item.time),
-            senderName: item.senderName || 'QQ用户',
-            content: formatSegmentsForModel(item.segments, {
-              activePeer,
-              mediaRefs,
-              forwardRefs,
-              nestedCounter,
-            }),
-          })),
+          formatted,
         };
       },
+      toModelOutput: ({ output }) => ({ type: 'text', value: output.formatted }),
     }),
 
     inspect_image: tool({
@@ -1116,7 +1521,7 @@ export function summarizeToolResult(toolName: string, output: unknown): string {
     case 'get_recent_messages':
       return `读取 ${String(obj.conversationName ?? '')} 的 ${String(obj.count ?? 0)} 条消息`;
     case 'get_messages_around':
-      return `读取 seq=${String(obj.targetSeq ?? '')} 周边 ${Array.isArray(obj.messages) ? obj.messages.length : 0} 条消息`;
+      return `读取 seq=${String(obj.targetSeq ?? '')} 周边 ${String(obj.count ?? 0)} 条消息`;
     case 'search_messages':
       return `命中 ${String(obj.count ?? 0)} 条消息`;
     case 'list_friends':
