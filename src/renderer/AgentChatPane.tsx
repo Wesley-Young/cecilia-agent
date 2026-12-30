@@ -382,12 +382,17 @@ const SmoothMarkdownPart = memo(function SmoothMarkdownPart({
 const ToolCallCard = memo(function ToolCallCard({
   call,
   nested = false,
+  waiting = false,
+  compacting = false,
 }: {
   call: AgentToolCallRecord;
   nested?: boolean;
+  waiting?: boolean;
+  compacting?: boolean;
 }) {
   const [isOpen, setIsOpen] = useState(false);
   const durationMs = call.finishedAt && call.startedAt ? Math.max(0, call.finishedAt - call.startedAt) : undefined;
+  const showInlinePending = !nested && waiting && call.status !== 'running';
 
   return (
     <div className={nested ? 'cag-work-nested-item' : 'cag-tool-item'}>
@@ -413,7 +418,14 @@ const ToolCallCard = memo(function ToolCallCard({
         ) : call.error ? (
           <span className="cag-tool-summary cag-text-danger">{call.error}</span>
         ) : null}
-        {durationMs !== undefined ? <span className="cag-tool-duration">{formatDurationMs(durationMs)}</span> : null}
+        {showInlinePending ? (
+          <span className="cag-tool-pending">
+            <Spinner size="sm" />
+            <span>{compacting ? '压缩中' : '处理中'}</span>
+          </span>
+        ) : durationMs !== undefined ? (
+          <span className="cag-tool-duration">{formatDurationMs(durationMs)}</span>
+        ) : null}
         <ChevronRight
           size={12}
           className={isOpen ? 'cag-chevron cag-chevron-open cag-text-muted' : 'cag-chevron cag-text-muted'}
@@ -440,9 +452,11 @@ const ToolCallCard = memo(function ToolCallCard({
 const WorkStepsGroup = memo(function WorkStepsGroup({
   steps,
   streaming,
+  compacting = false,
 }: {
   steps: readonly WorkStepPart[];
   streaming: boolean;
+  compacting?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
 
@@ -461,7 +475,8 @@ const WorkStepsGroup = memo(function WorkStepsGroup({
   const finishedCount = toolCalls.length - runningCalls.length;
   const lastStep = steps.at(-1);
   const isReasoningLive = streaming && runningCalls.length === 0 && lastStep?.type === 'reasoning';
-  const isLive = runningCalls.length > 0 || isReasoningLive;
+  const isWaitingNext = streaming && runningCalls.length === 0 && !isReasoningLive;
+  const isLive = runningCalls.length > 0 || isReasoningLive || isWaitingNext;
 
   let durationMs: number | undefined;
   if (!isLive && toolCalls.length > 0) {
@@ -520,7 +535,11 @@ const WorkStepsGroup = memo(function WorkStepsGroup({
         )}
         <span className="cag-tool-name">{title}</span>
         {summary ? <span className="cag-tool-summary">{summary}</span> : null}
-        {durationMs !== undefined ? <span className="cag-tool-duration">{formatDurationMs(durationMs)}</span> : null}
+        {isWaitingNext ? (
+          <span className="cag-tool-duration">{compacting ? '压缩中' : '处理中'}</span>
+        ) : durationMs !== undefined ? (
+          <span className="cag-tool-duration">{formatDurationMs(durationMs)}</span>
+        ) : null}
         <ChevronRight
           size={12}
           className={expanded ? 'cag-chevron cag-chevron-open cag-text-muted' : 'cag-chevron cag-text-muted'}
@@ -604,11 +623,7 @@ const AssistantFeedRow = memo(function AssistantFeedRow({
 }) {
   const parts = message.parts ?? [];
   const lastPart = parts.at(-1);
-  const hasRunningTool = parts.some((p) => p.type === 'tool-call' && p.toolCall.status === 'running');
-  const showWaitingIndicator =
-    streaming &&
-    !hasRunningTool &&
-    (compacting || !lastPart || lastPart.type === 'tool-call' || lastPart.type === 'compaction');
+  const showWaitingIndicator = streaming && (!lastPart || lastPart.type === 'compaction');
   const modelName = shortModelName(message.modelLabel);
 
   const handleCopy = () => {
@@ -686,9 +701,23 @@ const AssistantFeedRow = memo(function AssistantFeedRow({
             if (only.type === 'reasoning') {
               return <ReasoningBlock key={only.id} text={only.text} streaming={streaming && block.isLast} />;
             }
-            return <ToolCallCard key={only.toolCall.toolCallId} call={only.toolCall} />;
+            return (
+              <ToolCallCard
+                key={only.toolCall.toolCallId}
+                call={only.toolCall}
+                waiting={streaming && block.isLast}
+                compacting={compacting}
+              />
+            );
           }
-          return <WorkStepsGroup key={block.key} steps={block.steps} streaming={streaming && block.isLast} />;
+          return (
+            <WorkStepsGroup
+              key={block.key}
+              steps={block.steps}
+              streaming={streaming && block.isLast}
+              compacting={compacting}
+            />
+          );
         })}
         {showWaitingIndicator ? (
           <div className="cag-msg-pending">
