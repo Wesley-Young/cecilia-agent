@@ -134,6 +134,7 @@ export const TOOL_LABELS: Record<string, string> = {
   list_friends: '查询好友列表',
   list_groups: '查询群聊列表',
   get_group_members: '查看群成员',
+  expand_forward: '展开合并转发',
   inspect_image: '查看聊天图片',
 };
 

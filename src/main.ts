@@ -6,6 +6,7 @@ import { AgentRunner } from './main/runner.ts';
 import { AgentStore, toSessionSummary } from './main/store.ts';
 import type {
   AgentSettings,
+  CompactSessionInput,
   CreateSessionInput,
   FetchModelsInput,
   RegenerateAgentInput,
@@ -111,6 +112,9 @@ export default defineMainPlugin({
       if (!session) throw new Error('会话不存在');
       session.messages = [];
       session.messageCount = 0;
+      if (session.scope === 'global') {
+        session.title = '新对话';
+      }
       session.compactedSummary = undefined;
       session.compactedUpToMessageId = undefined;
       session.context = undefined;
@@ -134,6 +138,10 @@ export default defineMainPlugin({
 
     ctx.rpc.handle<RegenerateAgentInput>('agent.regenerate', async (input) => {
       return runner.regenerateLast(input);
+    });
+
+    ctx.rpc.handle<CompactSessionInput>('agent.compact', async (input) => {
+      return runner.compactSession(input);
     });
 
     ctx.rpc.handle<{ runId: string }>('agent.cancel', async ({ runId }) => {

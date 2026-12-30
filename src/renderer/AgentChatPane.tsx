@@ -29,6 +29,7 @@ import {
   type AgentToolCallRecord,
   type AgentUsage,
   CONTEXT_COMPACT_THRESHOLD,
+  type CompactSessionInput,
   type RegenerateAgentInput,
   type RunAgentInput,
   type RunAgentOutput,
@@ -72,6 +73,21 @@ interface PendingDeltaOp {
 
 const BOTTOM_THRESHOLD_PX = 36;
 const JUMP_BUTTON_THRESHOLD_PX = 160;
+
+type SlashCommandName = 'clear' | 'compact';
+
+interface SlashCommandDef {
+  name: SlashCommandName;
+  usage: string;
+  description: string;
+}
+
+const SLASH_COMMANDS: readonly SlashCommandDef[] = [
+  { name: 'clear', usage: '/clear', description: '清空当前对话' },
+  { name: 'compact', usage: '/compact', description: '压缩当前上下文' },
+];
+
+const SLASH_INPUT_RE = /^\/([a-zA-Z]*)$/;
 
 function formatClockTime(timestampMs: number): string {
   if (!timestampMs) return '';
@@ -759,6 +775,9 @@ export function AgentChatPane({
   const [draft, setDraft] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<AgentImageAttachment[]>([]);
   const [activeRun, setActiveRun] = useState<{ runId: string; assistantMessageId: string } | null>(null);
+  const [manualCompacting, setManualCompacting] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
   const [sendError, setSendError] = useState<string | undefined>();
   const [scrolledUp, setScrolledUp] = useState(false);
   const [enteringIds, setEnteringIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -827,6 +846,9 @@ export function AgentChatPane({
     }
     setSendError(undefined);
     setPendingAttachments([]);
+    setManualCompacting(false);
+    setSlashDismissed(false);
+    setSlashIndex(0);
     atBottomRef.current = true;
     lastScrollTopRef.current = 0;
     setScrolledUp(false);
@@ -1183,8 +1205,78 @@ export function AgentChatPane({
     void ctx.rpc.mutate('agent.cancel', { runId: activeRun.runId });
   };
 
+  const isBusy = Boolean(activeRun) || manualCompacting || Boolean(session?.context?.compacting);
+
+  const slashMatch = !slashDismissed && !isBusy ? SLASH_INPUT_RE.exec(draft) : null;
+  const slashQuery = slashMatch ? slashMatch[1].toLowerCase() : null;
+  const slashMatches =
+    slashQuery !== null
+      ? SLASH_COMMANDS.filter((cmd) => cmd.name.startsWith(slashQuery) || cmd.name.includes(slashQuery))
+      : [];
+  const activeSlashIndex = slashMatches.length > 0 ? Math.min(slashIndex, slashMatches.length - 1) : 0;
+
+  const executeSlashCommand = useCallback(
+    async (command: SlashCommandName) => {
+      if (!session || isBusy) return;
+      setDraft('');
+      setPendingAttachments([]);
+      setSendError(undefined);
+      setSlashDismissed(false);
+      setSlashIndex(0);
+
+      if (command === 'clear') {
+        if (session.messages.length === 0) return;
+        try {
+          const cleared = await ctx.rpc.mutate<AgentSession>('sessions.clear', { id: session.id });
+          onSessionChangeRef.current(() => cleared);
+        } catch (error) {
+          setSendError(error instanceof Error ? error.message : '清空失败');
+        }
+        return;
+      }
+
+      if (command === 'compact') {
+        if (!selectedModel) {
+          setSendError('请先在插件设置中添加供应商与模型');
+          return;
+        }
+        setManualCompacting(true);
+        const payload: CompactSessionInput = {
+          sessionId: session.id,
+          providerId: selectedModel.provider.id,
+          modelId: selectedModel.modelId,
+          peer: peer ?? session.peer,
+          peerTitle: peerTitle ?? session.peerTitle,
+        };
+        try {
+          const updated = await ctx.rpc.mutate<AgentSession>('agent.compact', payload);
+          onSessionChangeRef.current(() => updated);
+        } catch (error) {
+          setSendError(error instanceof Error ? error.message : '压缩上下文失败');
+        } finally {
+          setManualCompacting(false);
+        }
+      }
+    },
+    [ctx, session, isBusy, selectedModel, peer, peerTitle],
+  );
+
   const handleSubmit = () => {
-    if (!draft.trim() || activeRun) return;
+    const trimmed = draft.trim();
+    if (!trimmed || isBusy) return;
+    if (slashMatches.length > 0) {
+      void executeSlashCommand(slashMatches[activeSlashIndex].name);
+      return;
+    }
+    const lower = trimmed.toLowerCase();
+    if (lower === '/clear') {
+      void executeSlashCommand('clear');
+      return;
+    }
+    if (lower === '/compact') {
+      void executeSlashCommand('compact');
+      return;
+    }
     const content = draft;
     const attachments = pendingAttachments.length > 0 ? pendingAttachments : undefined;
     setDraft('');
@@ -1193,6 +1285,34 @@ export function AgentChatPane({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashMatches.length > 0 && !event.nativeEvent.isComposing) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        setSlashIndex((prev) => (prev + 1) % slashMatches.length);
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        setSlashIndex((prev) => (prev - 1 + slashMatches.length) % slashMatches.length);
+        return;
+      }
+      if (event.key === 'Tab') {
+        event.preventDefault();
+        setDraft(slashMatches[activeSlashIndex].usage);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        void executeSlashCommand(slashMatches[activeSlashIndex].name);
+        return;
+      }
+    }
+
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
       handleSubmit();
@@ -1336,41 +1456,69 @@ export function AgentChatPane({
             })}
           </div>
         ) : null}
-        <div className="cag-prompt-pill">
-          <textarea
-            ref={textareaRef}
-            className="cag-prompt-input"
-            rows={1}
-            value={draft}
-            placeholder={selectedModel ? '向 Agent 提问…' : '请先配置模型'}
-            disabled={!selectedModel || loading}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={handleKeyDown}
-          />
-          {activeRun ? (
-            <Button
-              variant="danger-soft"
-              size="sm"
-              isIconOnly
-              className="cag-prompt-btn"
-              onPress={handleStop}
-              aria-label="停止生成"
-            >
-              <Square size={12} />
-            </Button>
-          ) : (
-            <Button
-              variant="primary"
-              size="sm"
-              isIconOnly
-              className="cag-prompt-btn"
-              isDisabled={!selectedModel || !draft.trim() || loading}
-              onPress={handleSubmit}
-              aria-label="发送"
-            >
-              <ArrowUp size={15} />
-            </Button>
-          )}
+        <div className="cag-prompt-wrap">
+          {slashMatches.length > 0 ? (
+            <div className="cag-slash-menu" role="listbox" aria-label="斜杠命令">
+              {slashMatches.map((cmd, idx) => {
+                const active = idx === activeSlashIndex;
+                return (
+                  <button
+                    key={cmd.name}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    className={active ? 'cag-slash-item cag-slash-item-active' : 'cag-slash-item'}
+                    onMouseEnter={() => setSlashIndex(idx)}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => void executeSlashCommand(cmd.name)}
+                  >
+                    <span className="cag-slash-cmd">{cmd.usage}</span>
+                    <span className="cag-slash-desc">{cmd.description}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+          <div className="cag-prompt-pill">
+            <textarea
+              ref={textareaRef}
+              className="cag-prompt-input"
+              rows={1}
+              value={draft}
+              placeholder={selectedModel ? '输入消息或 / 命令…' : '请先配置模型'}
+              disabled={!selectedModel || loading}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                setSlashDismissed(false);
+                setSlashIndex(0);
+              }}
+              onKeyDown={handleKeyDown}
+            />
+            {activeRun ? (
+              <Button
+                variant="danger-soft"
+                size="sm"
+                isIconOnly
+                className="cag-prompt-btn"
+                onPress={handleStop}
+                aria-label="停止生成"
+              >
+                <Square size={12} />
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                size="sm"
+                isIconOnly
+                className="cag-prompt-btn"
+                isDisabled={!selectedModel || !draft.trim() || loading || isBusy}
+                onPress={handleSubmit}
+                aria-label="发送"
+              >
+                <ArrowUp size={15} />
+              </Button>
+            )}
+          </div>
         </div>
         <ContextMeter context={session?.context} />
       </div>

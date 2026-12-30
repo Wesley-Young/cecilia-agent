@@ -17,13 +17,17 @@ import { z } from 'zod';
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_MESSAGES_PER_FETCH = 120;
+const MAX_FORWARD_MESSAGES_PER_FETCH = 100;
 
 const sceneSchema = z.enum(['friend', 'group', 'dataline']);
 
 type MediaResourceKind = 'img' | 'mface';
+type ChatResourceKind = MediaResourceKind | 'fwd';
 
 const FULL_MEDIA_REF_RE = /^(friend|group|dataline)-(\d+)-(img|mface)-(\d+)-(\d+)$/;
 const SHORT_MEDIA_REF_RE = /^(img|mface)-(\d+)-(\d+)$/;
+const FULL_FORWARD_REF_RE = /^(friend|group|dataline)-(\d+)-fwd-(\d+)-(\d+)$/;
+const SHORT_FORWARD_REF_RE = /^fwd-(\d+)-(\d+)$/;
 
 function formatTimestamp(unixSeconds: number): string {
   if (!unixSeconds || unixSeconds <= 0) return '未知时间';
@@ -207,9 +211,9 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-function buildMediaRef(
+function buildResourceRef(
   peer: Peer,
-  kind: MediaResourceKind,
+  kind: ChatResourceKind,
   seq: number | null,
   order: number,
   activePeer?: Peer,
@@ -225,12 +229,21 @@ function buildMediaRef(
   };
 }
 
+interface NestedRefCounter {
+  img: number;
+  mface: number;
+  fwd: number;
+}
+
 interface FormatSegmentOptions {
   peer?: Peer;
   seq?: number | null;
   messageId?: number;
   activePeer?: Peer;
   mediaRefs?: Map<string, ReadableMediaTarget>;
+  forwardRefs?: Map<string, string>;
+  /** Present when formatting segments inside an expanded forward bundle (no outer peer/seq). */
+  nestedCounter?: NestedRefCounter;
   inReplyPreview?: boolean;
 }
 
@@ -238,6 +251,7 @@ export function formatSegmentsForModel(segments: readonly Segment[], options: Fo
   const parts: string[] = [];
   let imgOrder = 0;
   let mfaceOrder = 0;
+  let fwdOrder = 0;
 
   for (const seg of segments) {
     switch (seg.type) {
@@ -257,44 +271,62 @@ export function formatSegmentsForModel(segments: readonly Segment[], options: Fo
         break;
       }
       case 'image': {
-        if (options.inReplyPreview || !options.peer) {
+        if (options.inReplyPreview || (!options.peer && !options.nestedCounter)) {
           parts.push(`[图片${seg.subType === 'sticker' ? '(动画表情)' : ''}${seg.summary ? ` ${seg.summary}` : ''}]`);
           break;
         }
-        imgOrder += 1;
-        const { displayRef, fullRef } = buildMediaRef(
-          options.peer,
-          'img',
-          options.seq ?? null,
-          imgOrder,
-          options.activePeer,
-          options.messageId,
-        );
         const target: ReadableMediaTarget = { type: 'image', fileId: seg.fileId };
-        options.mediaRefs?.set(displayRef, target);
-        options.mediaRefs?.set(fullRef, target);
+        let displayRef: string;
+        if (options.peer) {
+          imgOrder += 1;
+          const built = buildResourceRef(
+            options.peer,
+            'img',
+            options.seq ?? null,
+            imgOrder,
+            options.activePeer,
+            options.messageId,
+          );
+          displayRef = built.displayRef;
+          options.mediaRefs?.set(built.displayRef, target);
+          options.mediaRefs?.set(built.fullRef, target);
+        } else {
+          const counter = options.nestedCounter as NestedRefCounter;
+          counter.img += 1;
+          displayRef = `img-fwd-${counter.img}`;
+          options.mediaRefs?.set(displayRef, target);
+        }
         parts.push(
           `[图片${seg.subType === 'sticker' ? '(动画表情)' : ''} id=${displayRef}${seg.summary ? ` 摘要=${seg.summary}` : ''}]`,
         );
         break;
       }
       case 'market-face': {
-        if (options.inReplyPreview || !options.peer) {
+        if (options.inReplyPreview || (!options.peer && !options.nestedCounter)) {
           parts.push(`[商城表情${seg.summary ? ` ${seg.summary}` : ''}]`);
           break;
         }
-        mfaceOrder += 1;
-        const { displayRef, fullRef } = buildMediaRef(
-          options.peer,
-          'mface',
-          options.seq ?? null,
-          mfaceOrder,
-          options.activePeer,
-          options.messageId,
-        );
         const target: ReadableMediaTarget = { type: 'market-face', url: seg.url };
-        options.mediaRefs?.set(displayRef, target);
-        options.mediaRefs?.set(fullRef, target);
+        let displayRef: string;
+        if (options.peer) {
+          mfaceOrder += 1;
+          const built = buildResourceRef(
+            options.peer,
+            'mface',
+            options.seq ?? null,
+            mfaceOrder,
+            options.activePeer,
+            options.messageId,
+          );
+          displayRef = built.displayRef;
+          options.mediaRefs?.set(built.displayRef, target);
+          options.mediaRefs?.set(built.fullRef, target);
+        } else {
+          const counter = options.nestedCounter as NestedRefCounter;
+          counter.mface += 1;
+          displayRef = `mface-fwd-${counter.mface}`;
+          options.mediaRefs?.set(displayRef, target);
+        }
         parts.push(`[商城表情${seg.summary ? ` ${seg.summary}` : ''} id=${displayRef}]`);
         break;
       }
@@ -307,11 +339,35 @@ export function formatSegmentsForModel(segments: readonly Segment[], options: Fo
       case 'file':
         parts.push(`[文件 ${seg.name} (${formatFileSize(seg.size)})]`);
         break;
-      case 'forward':
-        parts.push(
-          `[合并转发: ${seg.title || seg.summary}${seg.preview.length > 0 ? ` | ${seg.preview.slice(0, 4).join(' / ')}` : ''}]`,
-        );
+      case 'forward': {
+        const previewText = seg.preview.length > 0 ? ` | ${seg.preview.slice(0, 4).join(' / ')}` : '';
+        if (options.inReplyPreview || !seg.resId || (!options.peer && !options.nestedCounter)) {
+          parts.push(`[合并转发: ${seg.title || seg.summary}${previewText}]`);
+          break;
+        }
+        let displayRef: string;
+        if (options.peer) {
+          fwdOrder += 1;
+          const built = buildResourceRef(
+            options.peer,
+            'fwd',
+            options.seq ?? null,
+            fwdOrder,
+            options.activePeer,
+            options.messageId,
+          );
+          displayRef = built.displayRef;
+          options.forwardRefs?.set(built.displayRef, seg.resId);
+          options.forwardRefs?.set(built.fullRef, seg.resId);
+        } else {
+          const counter = options.nestedCounter as NestedRefCounter;
+          counter.fwd += 1;
+          displayRef = `fwd-sub-${counter.fwd}`;
+          options.forwardRefs?.set(displayRef, seg.resId);
+        }
+        parts.push(`[合并转发 id=${displayRef}: ${seg.title || seg.summary}${previewText}]`);
         break;
+      }
       case 'light-app':
         parts.push(formatLightAppForModel(seg.appName, seg.payload));
         break;
@@ -345,6 +401,7 @@ function formatMessageRecord(
   msg: ChatMessage,
   activePeer: Peer | undefined,
   mediaRefs: Map<string, ReadableMediaTarget>,
+  forwardRefs: Map<string, string>,
 ) {
   const reactions = formatReactionsForModel(msg.reactions);
   return {
@@ -363,9 +420,49 @@ function formatMessageRecord(
             messageId: msg.id,
             activePeer,
             mediaRefs,
+            forwardRefs,
           }),
     ...(reactions ? { reactions } : {}),
   };
+}
+
+async function resolveForwardRefFromStore(
+  ctx: MainExtensionContext,
+  ref: string,
+  activePeer: Peer | undefined,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  let peer: Peer;
+  let seq: number;
+  let order: number;
+
+  const fullMatch = FULL_FORWARD_REF_RE.exec(ref);
+  if (fullMatch) {
+    peer = { scene: fullMatch[1] as Scene, uin: Number(fullMatch[2]) };
+    seq = Number(fullMatch[3]);
+    order = Number(fullMatch[4]);
+  } else {
+    const shortMatch = SHORT_FORWARD_REF_RE.exec(ref);
+    if (!shortMatch || !activePeer) return null;
+    peer = activePeer;
+    seq = Number(shortMatch[1]);
+    order = Number(shortMatch[2]);
+  }
+
+  if (order <= 0 || seq <= 0) return null;
+
+  const page = await ctx.chat.getMessagesAround(peer, seq, { signal });
+  const targetMsg = page.messages.find((m) => m.seq === seq);
+  if (!targetMsg) return null;
+
+  let seen = 0;
+  for (const seg of targetMsg.segments) {
+    if (seg.type === 'forward' && seg.resId) {
+      seen += 1;
+      if (seen === order) return seg.resId;
+    }
+  }
+  return null;
 }
 
 async function resolveMediaRefFromStore(
@@ -429,6 +526,8 @@ function matchesKeyword(query: string | undefined, fields: readonly (string | nu
 
 export function createCeciliaReadOnlyTools(ctx: MainExtensionContext, activePeer?: Peer) {
   const mediaRefs = new Map<string, ReadableMediaTarget>();
+  const forwardRefs = new Map<string, string>();
+  const nestedCounter: NestedRefCounter = { img: 0, mface: 0, fwd: 0 };
 
   return {
     get_account_info: tool({
@@ -531,7 +630,7 @@ export function createCeciliaReadOnlyTools(ctx: MainExtensionContext, activePeer
           count: trimmed.length,
           hasMore,
           nextCursor,
-          messages: trimmed.map((msg) => formatMessageRecord(msg, activePeer, mediaRefs)),
+          messages: trimmed.map((msg) => formatMessageRecord(msg, activePeer, mediaRefs, forwardRefs)),
         };
       },
     }),
@@ -554,7 +653,7 @@ export function createCeciliaReadOnlyTools(ctx: MainExtensionContext, activePeer
           targetSeq: seq,
           hasOlder: page.hasOlder,
           hasNewer: page.hasNewer,
-          messages: page.messages.map((msg) => formatMessageRecord(msg, activePeer, mediaRefs)),
+          messages: page.messages.map((msg) => formatMessageRecord(msg, activePeer, mediaRefs, forwardRefs)),
         };
       },
     }),
@@ -626,6 +725,7 @@ export function createCeciliaReadOnlyTools(ctx: MainExtensionContext, activePeer
                 messageId: item.id,
                 activePeer,
                 mediaRefs,
+                forwardRefs,
               }) || item.text,
           })),
         );
@@ -724,6 +824,58 @@ export function createCeciliaReadOnlyTools(ctx: MainExtensionContext, activePeer
       },
     }),
 
+    expand_forward: tool({
+      description:
+        '展开聊天记录中的合并转发消息，读取其中的全部对话内容（支持继续展开嵌套转发，以及用 inspect_image 查看转发内的图片）。传入消息中标注的合并转发 id（如 fwd-123-1、group-10001-fwd-123-1 或嵌套 fwd-sub-1）。',
+      inputSchema: z.object({
+        id: z
+          .string()
+          .min(1)
+          .describe('消息中标注的合并转发 id，如 fwd-123-1、group-10001-fwd-123-1 或嵌套转发 fwd-sub-1'),
+        offset: z.number().int().min(0).optional().describe('起始偏移条数，默认 0，用于分页续读超长转发'),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_FORWARD_MESSAGES_PER_FETCH)
+          .optional()
+          .describe('单次返回条数，默认 50，最多 100'),
+      }),
+      execute: async ({ id, offset = 0, limit = 50 }, { abortSignal }) => {
+        const trimmedId = id.trim();
+        const resId =
+          forwardRefs.get(trimmedId) ?? (await resolveForwardRefFromStore(ctx, trimmedId, activePeer, abortSignal));
+        if (!resId) {
+          throw new Error(`未找到合并转发 ${trimmedId}，请确认 id 来自已读取的聊天记录。`);
+        }
+
+        const all = await ctx.chat.getForwardedMessages(resId, abortSignal);
+        const slice = all.slice(offset, offset + limit);
+        const hasMore = offset + slice.length < all.length;
+
+        return {
+          id: trimmedId,
+          total: all.length,
+          offset,
+          returned: slice.length,
+          hasMore,
+          nextOffset: hasMore ? offset + slice.length : null,
+          messages: slice.map((item, idx) => ({
+            index: offset + idx + 1,
+            ...(item.seq > 0 ? { seq: item.seq } : {}),
+            time: formatTimestamp(item.time),
+            senderName: item.senderName || 'QQ用户',
+            content: formatSegmentsForModel(item.segments, {
+              activePeer,
+              mediaRefs,
+              forwardRefs,
+              nestedCounter,
+            }),
+          })),
+        };
+      },
+    }),
+
     inspect_image: tool({
       description:
         '读取聊天记录中的图片或商城表情供多模态模型直接查看。优先传消息中的短资源 id（如 img-123-1 或 group-10001-img-123-1）；也可传外部图片 url。',
@@ -802,6 +954,8 @@ export function summarizeToolResult(toolName: string, output: unknown): string {
       return `返回 ${String(obj.returned ?? 0)} / ${String(obj.total ?? 0)} 个群聊`;
     case 'get_group_members':
       return `返回 ${String(obj.returned ?? 0)} / ${String(obj.totalMembers ?? 0)} 位群成员`;
+    case 'expand_forward':
+      return `展开 ${String(obj.id ?? '合并转发')} 的 ${String(obj.returned ?? 0)} / ${String(obj.total ?? 0)} 条消息`;
     case 'inspect_image':
       return `已读取${obj.id ? ` ${String(obj.id)}` : '图片'} (${String(obj.mimeType ?? 'image')})`;
     default:

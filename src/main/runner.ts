@@ -13,6 +13,7 @@ import {
   type AgentToolCallRecord,
   type AgentUsage,
   CONTEXT_COMPACT_THRESHOLD,
+  type CompactSessionInput,
   type ProviderConfig,
   type ProviderKind,
   type RegenerateAgentInput,
@@ -383,6 +384,7 @@ export class AgentRunner {
   private readonly store: AgentStore;
   private readonly activeRuns = new Map<string, LiveRunRecord>();
   private readonly liveBySession = new Map<string, LiveRunRecord>();
+  private readonly compactingSessions = new Set<string>();
 
   constructor(ctx: MainExtensionContext, store: AgentStore) {
     this.ctx = ctx;
@@ -468,8 +470,8 @@ export class AgentRunner {
       throw new Error('请输入内容');
     }
 
-    if (this.liveBySession.has(input.sessionId)) {
-      throw new Error('当前对话正在生成中');
+    if (this.liveBySession.has(input.sessionId) || this.compactingSessions.has(input.sessionId)) {
+      throw new Error('当前对话正在处理中');
     }
 
     const session = await this.store.getSession(input.sessionId);
@@ -561,8 +563,8 @@ export class AgentRunner {
   }
 
   async regenerateLast(input: RegenerateAgentInput): Promise<RunAgentOutput> {
-    if (this.liveBySession.has(input.sessionId)) {
-      throw new Error('当前对话正在生成中');
+    if (this.liveBySession.has(input.sessionId) || this.compactingSessions.has(input.sessionId)) {
+      throw new Error('当前对话正在处理中');
     }
 
     const session = await this.store.getSession(input.sessionId);
@@ -655,6 +657,127 @@ export class AgentRunner {
       userMessageId: userMessage.id,
       assistantMessageId: assistantMessage.id,
     };
+  }
+
+  async compactSession(input: CompactSessionInput): Promise<AgentSession> {
+    if (this.liveBySession.has(input.sessionId) || this.compactingSessions.has(input.sessionId)) {
+      throw new Error('当前对话正在处理中');
+    }
+
+    const session = await this.store.getSession(input.sessionId);
+    if (!session || session.messages.length === 0) {
+      throw new Error('当前没有可压缩的对话记录');
+    }
+
+    const { summary: existingSummary, messages: effectiveHistory } = resolveEffectiveHistory(session.messages, session);
+    if (effectiveHistory.length === 0) {
+      throw new Error('当前上下文已是最新压缩状态');
+    }
+
+    const foldTargetId = effectiveHistory.at(-1)?.id;
+    if (!foldTargetId) {
+      throw new Error('当前没有可压缩的对话记录');
+    }
+
+    const { provider, modelId, apiKey } = await this.resolveModel(input.providerId, input.modelId);
+    const settings = await this.store.getSettings();
+    const boundPeer = input.peer ?? session.peer;
+    const boundPeerTitle = input.peerTitle ?? session.peerTitle;
+    const system = buildSystemPrompt(this.ctx, settings, boundPeer, boundPeerTitle);
+
+    const previewMessages = composeModelMessages(effectiveHistory, existingSummary, { role: 'user', content: '' });
+    const estimatedBefore = estimateModelMessagesTokens(previewMessages, system);
+    const beforeTokens = Math.max(session.context?.usedTokens ?? 0, estimatedBefore);
+
+    const compactRunId = `compact-${randomUUID().slice(0, 10)}`;
+    const controller = new AbortController();
+    this.compactingSessions.add(session.id);
+
+    const emitContext = (next: AgentContextSnapshot) => {
+      session.context = next;
+      this.emit({
+        type: 'run:context',
+        runId: compactRunId,
+        sessionId: session.id,
+        context: { ...next },
+      });
+    };
+
+    emitContext({
+      usedTokens: beforeTokens,
+      limitTokens: CONTEXT_COMPACT_THRESHOLD,
+      compacting: true,
+      compactionCount: session.context?.compactionCount,
+      lastCompactedAt: session.context?.lastCompactedAt,
+    });
+
+    try {
+      const model = createLanguageModel(this.ctx, {
+        kind: provider.kind,
+        name: provider.name,
+        baseUrl: provider.baseUrl,
+        apiKey,
+        modelId,
+      });
+
+      const transcript = formatAgentMessagesForCompaction(effectiveHistory, existingSummary);
+      const nextSummary = await summarizeForCompaction({
+        model,
+        providerKind: provider.kind,
+        transcript,
+        abortSignal: controller.signal,
+      });
+
+      session.compactedSummary = nextSummary;
+      session.compactedUpToMessageId = foldTargetId;
+
+      const compactedPreview = composeModelMessages([], nextSummary, { role: 'user', content: '' });
+      const afterTokens = estimateModelMessagesTokens(compactedPreview, system);
+      const now = Date.now();
+
+      // Attach a visible compaction divider to the trailing assistant message when present.
+      const lastMsg = session.messages.at(-1);
+      if (lastMsg && lastMsg.role === 'assistant') {
+        const compactionPart: { type: 'compaction'; id: string; beforeTokens: number; afterTokens: number } = {
+          type: 'compaction',
+          id: `${lastMsg.id}-mc-${randomUUID().slice(0, 6)}`,
+          beforeTokens,
+          afterTokens,
+        };
+        lastMsg.parts = [...(lastMsg.parts ?? []), compactionPart];
+        this.emit({
+          type: 'run:compaction',
+          runId: compactRunId,
+          sessionId: session.id,
+          assistantMessageId: lastMsg.id,
+          part: compactionPart,
+        });
+      }
+
+      session.updatedAt = now;
+      emitContext({
+        usedTokens: afterTokens,
+        limitTokens: CONTEXT_COMPACT_THRESHOLD,
+        compacting: false,
+        compactionCount: (session.context?.compactionCount ?? 0) + 1,
+        lastCompactedAt: now,
+      });
+
+      await this.store.saveSession(stripTransientFields(session));
+      this.emit({ type: 'session:updated', session: toSessionSummary(session) });
+      return this.hydrateSession(session) ?? session;
+    } catch (error) {
+      emitContext({
+        usedTokens: beforeTokens,
+        limitTokens: CONTEXT_COMPACT_THRESHOLD,
+        compacting: false,
+        compactionCount: session.context?.compactionCount,
+        lastCompactedAt: session.context?.lastCompactedAt,
+      });
+      throw error;
+    } finally {
+      this.compactingSessions.delete(session.id);
+    }
   }
 
   private async executeRun(params: {

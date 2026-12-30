@@ -1,5 +1,5 @@
 minimumReleaseAgeExclude:
-  - "@acidify/cecilia-plugin-sdk@0.29.0"
+  - "@acidify/cecilia-plugin-sdk"
   - ai
   - "@ai-sdk/*"
   - zod

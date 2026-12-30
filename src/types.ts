@@ -166,6 +166,8 @@ export interface RegenerateAgentInput {
   peerTitle?: string;
 }
 
+export type CompactSessionInput = RegenerateAgentInput;
+
 export type AgentStreamEvent =
   | {
       type: 'run:start';
