@@ -1,0 +1,142 @@
+import type { Peer } from '@acidify/cecilia-plugin-sdk/model';
+import { peerKey } from '@acidify/cecilia-plugin-sdk/model';
+import type { RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
+import { useEffect, useState } from 'react';
+
+import type { AgentImageAttachment, AgentStateSnapshot, AgentStreamEvent, PublicProviderConfig } from '../types.ts';
+
+export interface PendingPromptRequest {
+  id: string;
+  target: 'global' | 'chat';
+  peer?: Peer;
+  peerTitle?: string;
+  prompt: string;
+  attachments?: AgentImageAttachment[];
+}
+
+type PromptListener = (req: PendingPromptRequest) => void;
+
+let pendingQueue: PendingPromptRequest[] = [];
+const promptListeners = new Set<PromptListener>();
+let activeCopilotCloser: (() => void) | null = null;
+
+export function registerCopilotCloseHandler(handler: () => void): () => void {
+  activeCopilotCloser = handler;
+  return () => {
+    if (activeCopilotCloser === handler) {
+      activeCopilotCloser = null;
+    }
+  };
+}
+
+export function requestAnimatedCopilotClose(fallbackClose: () => void): void {
+  if (activeCopilotCloser) {
+    activeCopilotCloser();
+  } else {
+    fallbackClose();
+  }
+}
+
+export function dispatchPendingPrompt(req: Omit<PendingPromptRequest, 'id'>): void {
+  const full: PendingPromptRequest = {
+    ...req,
+    id: `req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+  };
+  pendingQueue = [...pendingQueue, full];
+  for (const listener of promptListeners) {
+    listener(full);
+  }
+}
+
+export function consumePendingPrompt(
+  predicate: (req: PendingPromptRequest) => boolean,
+): PendingPromptRequest | undefined {
+  const index = pendingQueue.findIndex(predicate);
+  if (index === -1) return undefined;
+  const [matched] = pendingQueue.splice(index, 1);
+  return matched;
+}
+
+export function subscribePendingPrompts(listener: PromptListener): () => void {
+  promptListeners.add(listener);
+  return () => {
+    promptListeners.delete(listener);
+  };
+}
+
+export function matchesChatPrompt(req: PendingPromptRequest, peer: Peer): boolean {
+  return req.target === 'chat' && Boolean(req.peer && peerKey(req.peer) === peerKey(peer));
+}
+
+export function useAgentState(ctx: RendererExtensionContext): {
+  state: AgentStateSnapshot | null;
+  loading: boolean;
+  refresh: () => Promise<void>;
+} {
+  const [state, setState] = useState<AgentStateSnapshot | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    void ctx.rpc
+      .query<AgentStateSnapshot>('state.get')
+      .then((next) => {
+        if (!active) return;
+        setState(next);
+        setLoading(false);
+      })
+      .catch(() => {
+        if (!active) return;
+        setLoading(false);
+      });
+
+    const off = ctx.rpc.onEvent<AgentStreamEvent>('agent:event', (event) => {
+      if (event.type === 'state:updated') {
+        setState(event.state);
+      }
+    });
+
+    return () => {
+      active = false;
+      off();
+    };
+  }, [ctx]);
+
+  const refresh = async () => {
+    const next = await ctx.rpc.query<AgentStateSnapshot>('state.get');
+    setState(next);
+  };
+
+  return { state, loading, refresh };
+}
+
+export function resolveSelectedModel(
+  state: AgentStateSnapshot | null,
+): { provider: PublicProviderConfig; modelId: string } | null {
+  if (!state) return null;
+  const enabled = state.providers.filter((p) => p.enabled && p.models.length > 0);
+  if (enabled.length === 0) return null;
+
+  const provider = enabled.find((p) => p.id === state.settings.lastProviderId) ?? enabled[0];
+  const targetModelId = provider.id === state.settings.lastProviderId ? state.settings.lastModelId : '';
+  const modelId = targetModelId && provider.models.includes(targetModelId) ? targetModelId : provider.models[0];
+
+  if (!modelId) return null;
+  return { provider, modelId };
+}
+
+export const TOOL_LABELS: Record<string, string> = {
+  get_account_info: '获取账号信息',
+  list_conversations: '读取会话列表',
+  get_recent_messages: '查看最近消息',
+  get_messages_around: '查看消息上下文',
+  search_messages: '搜索聊天记录',
+  list_friends: '查询好友列表',
+  list_groups: '查询群聊列表',
+  get_group_members: '查看群成员',
+  inspect_image: '查看聊天图片',
+};
+
+export function formatToolLabel(toolName: string): string {
+  return TOOL_LABELS[toolName] ?? toolName;
+}

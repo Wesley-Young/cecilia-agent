@@ -1,0 +1,995 @@
+import type { Peer } from '@acidify/cecilia-plugin-sdk/model';
+import { getCeciliaSdk, type RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
+import { Avatar, Button, Spinner, toast } from '@acidify/cecilia-plugin-sdk/ui';
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  Bot,
+  Brain,
+  CheckCircle2,
+  ChevronRight,
+  Copy,
+  Image as ImageIcon,
+  RotateCcw,
+  Square,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { type KeyboardEvent, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+
+import type {
+  AgentImageAttachment,
+  AgentMessage,
+  AgentMessagePart,
+  AgentSession,
+  AgentStateSnapshot,
+  AgentStreamEvent,
+  AgentToolCallRecord,
+  RegenerateAgentInput,
+  RunAgentInput,
+  RunAgentOutput,
+} from '../types.ts';
+import { MarkdownView } from './MarkdownView.tsx';
+import { formatToolLabel, resolveSelectedModel } from './state.ts';
+import { useSmoothText } from './useSmoothText.ts';
+
+export interface AgentChatStarter {
+  label: string;
+  prompt: string;
+}
+
+export interface AgentChatPaneProps {
+  ctx: RendererExtensionContext;
+  state: AgentStateSnapshot | null;
+  session: AgentSession | null;
+  loading?: boolean;
+  /** Vertical switch direction from the previous session (`1` down, `-1` up, `0` initial/other). */
+  enterDirection?: -1 | 0 | 1;
+  peer?: Peer;
+  peerTitle?: string;
+  compact?: boolean;
+  starters: readonly AgentChatStarter[];
+  onSessionChange: (updater: (prev: AgentSession | null) => AgentSession | null) => void;
+  /** External prompt trigger (e.g. from context menus). Processed once per unique `triggerId`. */
+  externalTrigger?: {
+    triggerId: string;
+    prompt: string;
+    attachments?: AgentImageAttachment[];
+  } | null;
+  onExternalTriggerConsumed?: (triggerId: string) => void;
+}
+
+interface PendingDeltaOp {
+  assistantMessageId: string;
+  kind: 'text' | 'reasoning';
+  partId: string;
+  delta: string;
+}
+
+const BOTTOM_THRESHOLD_PX = 36;
+const JUMP_BUTTON_THRESHOLD_PX = 160;
+
+function formatClockTime(timestampMs: number): string {
+  if (!timestampMs) return '';
+  const d = new Date(timestampMs);
+  if (Number.isNaN(d.getTime())) return '';
+  const h = String(d.getHours()).padStart(2, '0');
+  const m = String(d.getMinutes()).padStart(2, '0');
+  return `${h}:${m}`;
+}
+
+function shortModelName(modelLabel?: string): string {
+  if (!modelLabel) return '';
+  const idx = modelLabel.lastIndexOf(' / ');
+  return idx >= 0 ? modelLabel.slice(idx + 3) : modelLabel;
+}
+
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value ?? {}, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function applyDeltaOps(
+  prev: AgentSession | null,
+  sessionId: string,
+  ops: readonly PendingDeltaOp[],
+): AgentSession | null {
+  if (!prev || prev.id !== sessionId || ops.length === 0) return prev;
+  let changed = false;
+
+  const messages = prev.messages.map((msg) => {
+    const matched = ops.filter((op) => op.assistantMessageId === msg.id);
+    if (matched.length === 0) return msg;
+    changed = true;
+
+    const parts: AgentMessagePart[] = msg.parts ? msg.parts.map((p) => (p.type === 'tool-call' ? p : { ...p })) : [];
+    let nextText = msg.text;
+    let nextReasoning = msg.reasoning ?? '';
+
+    for (const op of matched) {
+      if (op.kind === 'text') {
+        const existingIndex = parts.findIndex((p) => p.type === 'text' && p.id === op.partId);
+        if (existingIndex >= 0) {
+          const target = parts[existingIndex] as { type: 'text'; id: string; text: string };
+          target.text += op.delta;
+        } else {
+          parts.push({ type: 'text', id: op.partId, text: op.delta });
+          if (nextText.length > 0) {
+            nextText += '\n\n';
+          }
+        }
+        nextText += op.delta;
+      } else {
+        const existingIndex = parts.findIndex((p) => p.type === 'reasoning' && p.id === op.partId);
+        if (existingIndex >= 0) {
+          const target = parts[existingIndex] as { type: 'reasoning'; id: string; text: string };
+          target.text += op.delta;
+        } else {
+          parts.push({ type: 'reasoning', id: op.partId, text: op.delta });
+        }
+        nextReasoning += op.delta;
+      }
+    }
+
+    return {
+      ...msg,
+      text: nextText,
+      reasoning: nextReasoning,
+      parts,
+    };
+  });
+
+  return changed ? { ...prev, messages } : prev;
+}
+
+const ReasoningBlock = memo(function ReasoningBlock({ text, streaming }: { text: string; streaming: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  const smooth = useSmoothText(text, streaming && expanded);
+  return (
+    <div className="cag-collapsible">
+      <button
+        type="button"
+        className="cag-collapsible-toggle"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+      >
+        <ChevronRight size={13} className={expanded ? 'cag-chevron cag-chevron-open' : 'cag-chevron'} />
+        <Brain size={13} />
+        <span>{streaming ? '思考中' : '思考'}</span>
+      </button>
+      <div className={expanded ? 'cag-collapse cag-collapse-open' : 'cag-collapse'} aria-hidden={!expanded}>
+        <div className="cag-collapse-inner">
+          <div className="cag-reasoning-body">{expanded ? smooth.text : text}</div>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const SmoothMarkdownPart = memo(function SmoothMarkdownPart({
+  ctx,
+  text,
+  streaming,
+}: {
+  ctx: RendererExtensionContext;
+  text: string;
+  streaming: boolean;
+}) {
+  const smooth = useSmoothText(text, streaming);
+  return <MarkdownView ctx={ctx} text={smooth.text} streaming={streaming || smooth.smoothing} />;
+});
+
+const ToolCallCard = memo(function ToolCallCard({ call }: { call: AgentToolCallRecord }) {
+  const [isOpen, setIsOpen] = useState(false);
+  const durationMs = call.finishedAt && call.startedAt ? Math.max(0, call.finishedAt - call.startedAt) : undefined;
+
+  return (
+    <div className="cag-tool-item">
+      <button type="button" className="cag-tool-row" aria-expanded={isOpen} onClick={() => setIsOpen((v) => !v)}>
+        <span className="cag-tool-icon">
+          {call.status === 'running' ? (
+            <Spinner size="sm" />
+          ) : call.status === 'error' ? (
+            <AlertCircle size={13} className="cag-text-danger" />
+          ) : (
+            <CheckCircle2 size={13} className="cag-text-accent" />
+          )}
+        </span>
+        <Wrench size={12} className="cag-text-muted cag-shrink-0" />
+        <span className="cag-tool-name">{formatToolLabel(call.toolName)}</span>
+        {call.resultSummary ? (
+          <span className="cag-tool-summary">{call.resultSummary}</span>
+        ) : call.error ? (
+          <span className="cag-tool-summary cag-text-danger">{call.error}</span>
+        ) : null}
+        {durationMs !== undefined ? (
+          <span className="cag-tool-duration">
+            {durationMs < 1000 ? `${durationMs}ms` : `${(durationMs / 1000).toFixed(1)}s`}
+          </span>
+        ) : null}
+        <ChevronRight
+          size={12}
+          className={isOpen ? 'cag-chevron cag-chevron-open cag-text-muted' : 'cag-chevron cag-text-muted'}
+        />
+      </button>
+      <div className={isOpen ? 'cag-collapse cag-collapse-open' : 'cag-collapse'} aria-hidden={!isOpen}>
+        <div className="cag-collapse-inner">
+          <div className="cag-tool-details">
+            <div className="cag-tool-detail-label">参数</div>
+            <pre className="cag-tool-json">{safeJsonStringify(call.args)}</pre>
+            {call.error ? (
+              <>
+                <div className="cag-tool-detail-label">错误</div>
+                <div className="cag-tool-error-text">{call.error}</div>
+              </>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const UserFeedRow = memo(function UserFeedRow({
+  message,
+  authorName,
+  avatarSrc,
+  entering,
+}: {
+  message: AgentMessage;
+  authorName: string;
+  avatarSrc?: string;
+  entering?: boolean;
+}) {
+  return (
+    <article
+      className={entering ? 'cag-feed-row cag-feed-row-user cag-anim-msg-enter' : 'cag-feed-row cag-feed-row-user'}
+    >
+      <div className="cag-feed-avatar">
+        <Avatar src={avatarSrc} name={authorName} size="sm" className="cag-avatar-circle" />
+      </div>
+      <div className="cag-feed-head">
+        <span className="cag-feed-author">{authorName}</span>
+        <span className="cag-feed-time">{formatClockTime(message.createdAt)}</span>
+      </div>
+      <div className="cag-feed-body">
+        {message.attachments && message.attachments.length > 0 ? (
+          <div className="cag-msg-attachments">
+            {message.attachments.map((att) => (
+              <span
+                key={`${message.id}-att-${att.fileId ?? att.url ?? att.label ?? att.kind}`}
+                className="cag-attachment-tag"
+              >
+                <ImageIcon size={12} />
+                <span>{att.label || '附带图片'}</span>
+              </span>
+            ))}
+          </div>
+        ) : null}
+        <div className="cag-feed-user-text">{message.text}</div>
+      </div>
+    </article>
+  );
+});
+
+const AssistantFeedRow = memo(function AssistantFeedRow({
+  ctx,
+  message,
+  streaming,
+  entering,
+  canRegenerate,
+  onRegenerate,
+}: {
+  ctx: RendererExtensionContext;
+  message: AgentMessage;
+  streaming: boolean;
+  entering?: boolean;
+  canRegenerate: boolean;
+  onRegenerate: () => void;
+}) {
+  const parts = message.parts ?? [];
+  const lastPart = parts.at(-1);
+  const hasRunningTool = parts.some((p) => p.type === 'tool-call' && p.toolCall.status === 'running');
+  const showWaitingIndicator = streaming && !hasRunningTool && (!lastPart || lastPart.type === 'tool-call');
+  const modelName = shortModelName(message.modelLabel);
+
+  const handleCopy = () => {
+    if (!message.text.trim()) return;
+    void getCeciliaSdk()
+      .clipboard.writeText(message.text)
+      .then(() => toast('已复制'))
+      .catch(() => toast.danger('复制失败'));
+  };
+
+  return (
+    <article
+      className={
+        entering ? 'cag-feed-row cag-feed-row-assistant cag-anim-msg-enter' : 'cag-feed-row cag-feed-row-assistant'
+      }
+    >
+      <div className="cag-feed-avatar">
+        <span className="cag-agent-badge" aria-hidden="true">
+          <Bot className="cag-agent-badge-icon" />
+        </span>
+      </div>
+      <div className="cag-feed-head">
+        <span className="cag-feed-author">Agent</span>
+        {modelName ? (
+          <span className="cag-feed-model" title={message.modelLabel}>
+            {modelName}
+          </span>
+        ) : null}
+        <span className="cag-feed-time">{formatClockTime(message.createdAt)}</span>
+        {!streaming ? (
+          <div className="cag-feed-actions">
+            {canRegenerate ? (
+              <button
+                type="button"
+                className="cag-feed-action-btn"
+                title="重新生成"
+                aria-label="重新生成"
+                onClick={onRegenerate}
+              >
+                <RotateCcw size={12} />
+              </button>
+            ) : null}
+            {message.text.trim() ? (
+              <button type="button" className="cag-feed-action-btn" title="复制" aria-label="复制" onClick={handleCopy}>
+                <Copy size={12} />
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="cag-feed-body">
+        {parts.map((part, idx) => {
+          const isLast = idx === parts.length - 1;
+          switch (part.type) {
+            case 'reasoning':
+              return <ReasoningBlock key={part.id} text={part.text} streaming={streaming && isLast} />;
+            case 'tool-call':
+              return <ToolCallCard key={part.toolCall.toolCallId} call={part.toolCall} />;
+            case 'text':
+              return <SmoothMarkdownPart key={part.id} ctx={ctx} text={part.text} streaming={streaming && isLast} />;
+            default:
+              return null;
+          }
+        })}
+        {showWaitingIndicator ? (
+          <div className="cag-msg-pending">
+            <Spinner size="sm" />
+            <span>{parts.length === 0 ? '生成中' : '处理中'}</span>
+          </div>
+        ) : null}
+        {message.error ? (
+          <div className="cag-msg-error">
+            <AlertCircle size={14} className="cag-shrink-0" />
+            <span>{message.error}</span>
+          </div>
+        ) : null}
+      </div>
+
+      {message.usage?.totalTokens ? <div className="cag-feed-usage">{message.usage.totalTokens} tokens</div> : null}
+    </article>
+  );
+});
+
+export function AgentChatPane({
+  ctx,
+  state,
+  session,
+  loading,
+  enterDirection = 0,
+  peer,
+  peerTitle,
+  compact,
+  starters,
+  onSessionChange,
+  externalTrigger,
+  onExternalTriggerConsumed,
+}: AgentChatPaneProps) {
+  const account = ctx.account.useAccount();
+  const selfName = account.self?.nickname?.trim() || '你';
+  const selfAvatarSrc = account.self?.uin ? `/avatars/friend/${account.self.uin}/100` : undefined;
+
+  const [draft, setDraft] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<AgentImageAttachment[]>([]);
+  const [activeRun, setActiveRun] = useState<{ runId: string; assistantMessageId: string } | null>(null);
+  const [sendError, setSendError] = useState<string | undefined>();
+  const [scrolledUp, setScrolledUp] = useState(false);
+  const [enteringIds, setEnteringIds] = useState<ReadonlySet<string>>(() => new Set());
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const knownMessageIdsRef = useRef<{ sessionId: string | undefined; ids: Set<string> }>({
+    sessionId: undefined,
+    ids: new Set(),
+  });
+  const enterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Cecilia-style directional bottom pin: only unpins when scrollTop actually moves up.
+  const atBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const pinRafRef = useRef<number | null>(null);
+  const consumedTriggerRef = useRef<string | null>(null);
+  const onSessionChangeRef = useRef(onSessionChange);
+  onSessionChangeRef.current = onSessionChange;
+
+  const sessionId = session?.id;
+  const hydratedRunId = session?.activeRunId ?? null;
+  const hydratedAssistantId = session?.activeAssistantMessageId ?? null;
+
+  const selectedModel = resolveSelectedModel(state);
+
+  const pinToBottomNow = useCallback((smooth = false) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (smooth && !getCeciliaSdk().env.getReducedMotion()) {
+      el.scrollTo({ top: targetTop, behavior: 'smooth' });
+    } else {
+      el.scrollTop = targetTop;
+    }
+    lastScrollTopRef.current = el.scrollTop;
+  }, []);
+
+  const schedulePinBottom = useCallback(() => {
+    if (!atBottomRef.current || pinRafRef.current !== null) return;
+    pinRafRef.current = window.requestAnimationFrame(() => {
+      pinRafRef.current = null;
+      if (!atBottomRef.current) return;
+      pinToBottomNow(false);
+    });
+  }, [pinToBottomNow]);
+
+  useEffect(() => {
+    return () => {
+      if (pinRafRef.current !== null) {
+        window.cancelAnimationFrame(pinRafRef.current);
+      }
+      if (enterTimerRef.current !== null) {
+        clearTimeout(enterTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Reset bottom pin and active run indicator when switching sessions or hydrating an in-flight run.
+  useEffect(() => {
+    void sessionId;
+    if (hydratedRunId && hydratedAssistantId) {
+      setActiveRun({ runId: hydratedRunId, assistantMessageId: hydratedAssistantId });
+    } else {
+      setActiveRun(null);
+    }
+    setSendError(undefined);
+    setPendingAttachments([]);
+    atBottomRef.current = true;
+    lastScrollTopRef.current = 0;
+    setScrolledUp(false);
+  }, [sessionId, hydratedRunId, hydratedAssistantId]);
+
+  // Pin immediately after session load or new message rows mount, and animate only newly arrived rows.
+  const messageCount = session?.messages.length ?? 0;
+  useLayoutEffect(() => {
+    if (loading || !sessionId) return;
+    const currentMsgs = session?.messages ?? [];
+    const tracker = knownMessageIdsRef.current;
+
+    if (tracker.sessionId !== sessionId) {
+      knownMessageIdsRef.current = {
+        sessionId,
+        ids: new Set(currentMsgs.map((m) => m.id)),
+      };
+      setEnteringIds(new Set());
+    } else {
+      const arrived = currentMsgs.filter((m) => !tracker.ids.has(m.id)).map((m) => m.id);
+      for (const id of arrived) tracker.ids.add(id);
+      if (arrived.length > 0) {
+        setEnteringIds(new Set(arrived));
+        if (enterTimerRef.current !== null) clearTimeout(enterTimerRef.current);
+        enterTimerRef.current = setTimeout(() => {
+          enterTimerRef.current = null;
+          setEnteringIds(new Set());
+        }, 260);
+      }
+    }
+
+    if (!atBottomRef.current) return;
+    pinToBottomNow(false);
+    schedulePinBottom();
+  }, [sessionId, loading, session?.messages, pinToBottomNow, schedulePinBottom]);
+
+  // Observe real DOM height growth of the feed (streaming text, code blocks, images, tool cards) to stay pinned.
+  const hasFeed = !loading && messageCount > 0;
+  useEffect(() => {
+    if (!hasFeed) return;
+    const contentEl = contentRef.current;
+    if (!contentEl || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (atBottomRef.current) {
+        pinToBottomNow(false);
+      }
+    });
+    observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [hasFeed, pinToBottomNow]);
+
+  // Subscribe to main-process streaming events with rAF delta batching.
+  useEffect(() => {
+    if (!sessionId) return;
+
+    let pendingDeltas: PendingDeltaOp[] = [];
+    let deltaRaf: number | null = null;
+
+    const flushDeltas = () => {
+      if (deltaRaf !== null) {
+        window.cancelAnimationFrame(deltaRaf);
+        deltaRaf = null;
+      }
+      if (pendingDeltas.length === 0) return;
+      const batch = pendingDeltas;
+      pendingDeltas = [];
+      onSessionChangeRef.current((prev) => applyDeltaOps(prev, sessionId, batch));
+    };
+
+    const enqueueDelta = (op: PendingDeltaOp) => {
+      pendingDeltas.push(op);
+      if (deltaRaf === null) {
+        deltaRaf = window.requestAnimationFrame(flushDeltas);
+      }
+    };
+
+    const off = ctx.rpc.onEvent<AgentStreamEvent>('agent:event', (event) => {
+      if (!('sessionId' in event) || event.sessionId !== sessionId) return;
+
+      switch (event.type) {
+        case 'run:start':
+          flushDeltas();
+          atBottomRef.current = true;
+          setScrolledUp(false);
+          setActiveRun({ runId: event.runId, assistantMessageId: event.assistantMessage.id });
+          onSessionChangeRef.current((prev) => {
+            if (!prev || prev.id !== sessionId) return prev;
+            const base = event.replacedAssistantMessageId
+              ? prev.messages.filter((m) => m.id !== event.replacedAssistantMessageId)
+              : prev.messages;
+            const existingIds = new Set(base.map((m) => m.id));
+            const appended: AgentMessage[] = [];
+            if (!existingIds.has(event.userMessage.id)) appended.push(event.userMessage);
+            if (!existingIds.has(event.assistantMessage.id)) appended.push(event.assistantMessage);
+            const messages = appended.length > 0 ? [...base, ...appended] : base;
+            return {
+              ...prev,
+              title: event.sessionTitle,
+              activeRunId: event.runId,
+              activeAssistantMessageId: event.assistantMessage.id,
+              messages,
+              messageCount: messages.length,
+              updatedAt: Date.now(),
+            };
+          });
+          schedulePinBottom();
+          break;
+
+        case 'run:reasoning-delta':
+          enqueueDelta({
+            assistantMessageId: event.assistantMessageId,
+            kind: 'reasoning',
+            partId: event.partId,
+            delta: event.delta,
+          });
+          break;
+
+        case 'run:text-delta':
+          enqueueDelta({
+            assistantMessageId: event.assistantMessageId,
+            kind: 'text',
+            partId: event.partId,
+            delta: event.delta,
+          });
+          break;
+
+        case 'run:tool-call':
+          flushDeltas();
+          onSessionChangeRef.current((prev) => {
+            if (!prev || prev.id !== sessionId) return prev;
+            return {
+              ...prev,
+              messages: prev.messages.map((msg) => {
+                if (msg.id !== event.assistantMessageId) return msg;
+                const prevCalls = msg.toolCalls ?? [];
+                if (prevCalls.some((c) => c.toolCallId === event.toolCall.toolCallId)) return msg;
+                const prevParts = msg.parts ?? [];
+                return {
+                  ...msg,
+                  toolCalls: [...prevCalls, event.toolCall],
+                  parts: [...prevParts, { type: 'tool-call', toolCall: event.toolCall }],
+                };
+              }),
+            };
+          });
+          break;
+
+        case 'run:tool-result':
+          flushDeltas();
+          onSessionChangeRef.current((prev) => {
+            if (!prev || prev.id !== sessionId) return prev;
+            return {
+              ...prev,
+              messages: prev.messages.map((msg) => {
+                if (msg.id !== event.assistantMessageId) return msg;
+                const updateCall = (call: AgentToolCallRecord): AgentToolCallRecord =>
+                  call.toolCallId === event.toolCallId
+                    ? { ...call, status: 'done', resultSummary: event.resultSummary, finishedAt: event.finishedAt }
+                    : call;
+                return {
+                  ...msg,
+                  toolCalls: msg.toolCalls?.map(updateCall),
+                  parts: msg.parts?.map((p) =>
+                    p.type === 'tool-call' ? { ...p, toolCall: updateCall(p.toolCall) } : p,
+                  ),
+                };
+              }),
+            };
+          });
+          break;
+
+        case 'run:tool-error':
+          flushDeltas();
+          onSessionChangeRef.current((prev) => {
+            if (!prev || prev.id !== sessionId) return prev;
+            return {
+              ...prev,
+              messages: prev.messages.map((msg) => {
+                if (msg.id !== event.assistantMessageId) return msg;
+                const updateCall = (call: AgentToolCallRecord): AgentToolCallRecord =>
+                  call.toolCallId === event.toolCallId
+                    ? { ...call, status: 'error', error: event.error, finishedAt: event.finishedAt }
+                    : call;
+                return {
+                  ...msg,
+                  toolCalls: msg.toolCalls?.map(updateCall),
+                  parts: msg.parts?.map((p) =>
+                    p.type === 'tool-call' ? { ...p, toolCall: updateCall(p.toolCall) } : p,
+                  ),
+                };
+              }),
+            };
+          });
+          break;
+
+        case 'run:finish':
+          flushDeltas();
+          setActiveRun((prev) => (prev?.runId === event.runId ? null : prev));
+          onSessionChangeRef.current((prev) => {
+            if (!prev || prev.id !== sessionId) return prev;
+            return {
+              ...prev,
+              activeRunId: null,
+              activeAssistantMessageId: null,
+              messages: prev.messages.map((msg) =>
+                msg.id === event.assistantMessageId ? { ...msg, usage: event.usage } : msg,
+              ),
+            };
+          });
+          break;
+
+        case 'run:error':
+          flushDeltas();
+          setActiveRun((prev) => (prev?.runId === event.runId ? null : prev));
+          onSessionChangeRef.current((prev) => {
+            if (!prev || prev.id !== sessionId) return prev;
+            return {
+              ...prev,
+              activeRunId: null,
+              activeAssistantMessageId: null,
+              messages: prev.messages.map((msg) =>
+                msg.id === event.assistantMessageId ? { ...msg, error: event.error } : msg,
+              ),
+            };
+          });
+          break;
+      }
+    });
+
+    return () => {
+      flushDeltas();
+      off();
+    };
+  }, [ctx, sessionId, schedulePinBottom]);
+
+  const sendPrompt = useCallback(
+    async (text: string, attachments?: AgentImageAttachment[]) => {
+      const trimmed = text.trim();
+      if (!trimmed || !session || activeRun) return;
+      if (!selectedModel) {
+        setSendError('请先在插件设置中添加供应商与模型');
+        return;
+      }
+
+      setSendError(undefined);
+      atBottomRef.current = true;
+      setScrolledUp(false);
+
+      const payload: RunAgentInput = {
+        sessionId: session.id,
+        prompt: trimmed,
+        providerId: selectedModel.provider.id,
+        modelId: selectedModel.modelId,
+        peer: peer ?? session.peer,
+        peerTitle: peerTitle ?? session.peerTitle,
+        attachments,
+      };
+
+      try {
+        const result = await ctx.rpc.mutate<RunAgentOutput>('agent.run', payload);
+        setActiveRun((prev) => prev ?? { runId: result.runId, assistantMessageId: result.assistantMessageId });
+      } catch (error) {
+        setSendError(error instanceof Error ? error.message : '发送失败');
+      }
+    },
+    [ctx, session, activeRun, selectedModel, peer, peerTitle],
+  );
+
+  const regenerateLast = useCallback(async () => {
+    if (!session || activeRun) return;
+    if (!selectedModel) {
+      setSendError('请先在插件设置中添加供应商与模型');
+      return;
+    }
+
+    setSendError(undefined);
+    atBottomRef.current = true;
+    setScrolledUp(false);
+
+    const payload: RegenerateAgentInput = {
+      sessionId: session.id,
+      providerId: selectedModel.provider.id,
+      modelId: selectedModel.modelId,
+      peer: peer ?? session.peer,
+      peerTitle: peerTitle ?? session.peerTitle,
+    };
+
+    try {
+      const result = await ctx.rpc.mutate<RunAgentOutput>('agent.regenerate', payload);
+      setActiveRun((prev) => prev ?? { runId: result.runId, assistantMessageId: result.assistantMessageId });
+    } catch (error) {
+      setSendError(error instanceof Error ? error.message : '重新生成失败');
+    }
+  }, [ctx, session, activeRun, selectedModel, peer, peerTitle]);
+
+  // Auto-resize single-row Discord-style textarea between 1 and 5 lines (28px matches the 28px send button).
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    void draft;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(120, Math.max(28, el.scrollHeight))}px`;
+  }, [draft]);
+
+  const fillPrompt = useCallback((text: string, attachments?: AgentImageAttachment[]) => {
+    setDraft(text);
+    if (attachments && attachments.length > 0) {
+      setPendingAttachments(attachments);
+    }
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      const slotIndex = el.value.indexOf('「」');
+      const caret = slotIndex >= 0 ? slotIndex + 1 : el.value.length;
+      el.setSelectionRange(caret, caret);
+    });
+  }, []);
+
+  // Consume external prompt triggers (from context menus) by populating the input box without auto-sending.
+  useEffect(() => {
+    if (!externalTrigger || loading) return;
+    if (consumedTriggerRef.current === externalTrigger.triggerId) return;
+    consumedTriggerRef.current = externalTrigger.triggerId;
+    onExternalTriggerConsumed?.(externalTrigger.triggerId);
+    fillPrompt(externalTrigger.prompt, externalTrigger.attachments);
+  }, [externalTrigger, loading, fillPrompt, onExternalTriggerConsumed]);
+
+  const handleStop = () => {
+    if (!activeRun) return;
+    void ctx.rpc.mutate('agent.cancel', { runId: activeRun.runId });
+  };
+
+  const handleSubmit = () => {
+    if (!draft.trim() || activeRun) return;
+    const content = draft;
+    const attachments = pendingAttachments.length > 0 ? pendingAttachments : undefined;
+    setDraft('');
+    setPendingAttachments([]);
+    void sendPrompt(content, attachments);
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      handleSubmit();
+    }
+  };
+
+  // Directional scroll tracking modeled after Cecilia's MessageList.tsx:
+  // only unpin `atBottom` when scrollTop actually moved up, never from lagging scroll events after content growth.
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const offset = el.scrollTop;
+    const scrollingUp = offset < lastScrollTopRef.current - 1;
+    lastScrollTopRef.current = offset;
+    const distanceFromBottom = el.scrollHeight - (offset + el.clientHeight);
+    if (distanceFromBottom <= BOTTOM_THRESHOLD_PX) {
+      atBottomRef.current = true;
+      setScrolledUp(false);
+    } else {
+      if (scrollingUp) {
+        atBottomRef.current = false;
+      }
+      if (!atBottomRef.current && distanceFromBottom > JUMP_BUTTON_THRESHOLD_PX) {
+        setScrolledUp(true);
+      }
+    }
+  };
+
+  const handleJumpToBottom = () => {
+    atBottomRef.current = true;
+    setScrolledUp(false);
+    pinToBottomNow(true);
+  };
+
+  const messages = session?.messages ?? [];
+  const lastAssistantId = (() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].role === 'assistant') return messages[i].id;
+    }
+    return null;
+  })();
+
+  const streamEnterClass =
+    enterDirection < 0 ? 'cag-anim-chat-down' : enterDirection > 0 ? 'cag-anim-chat-up' : 'cag-anim-view-enter';
+
+  return (
+    <div className={compact ? 'cag-chat-pane cag-chat-pane-compact' : 'cag-chat-pane'}>
+      <div className="cag-chat-viewport">
+        <div ref={scrollRef} className="cag-chat-scroll" onScroll={handleScroll}>
+          {loading ? (
+            <div className="cag-center-state">
+              <Spinner />
+            </div>
+          ) : messages.length === 0 ? (
+            <div key={sessionId ?? 'empty'} className={`cag-empty-state ${streamEnterClass}`}>
+              <div className="cag-empty-icon">
+                <Bot size={20} />
+              </div>
+              <div className="cag-empty-title">{!selectedModel ? '未配置模型' : peerTitle || 'Agent'}</div>
+              {!selectedModel ? <p className="cag-empty-desc">请在插件设置中添加供应商与模型</p> : null}
+              {selectedModel && starters.length > 0 ? (
+                <div className="cag-starters">
+                  {starters.map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      className="cag-starter-btn cag-press-scale"
+                      onClick={() => fillPrompt(item.prompt)}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : (
+            <div key={sessionId ?? 'feed'} ref={contentRef} className={`cag-feed ${streamEnterClass}`}>
+              {messages.map((msg) =>
+                msg.role === 'user' ? (
+                  <UserFeedRow
+                    key={msg.id}
+                    message={msg}
+                    authorName={selfName}
+                    avatarSrc={selfAvatarSrc}
+                    entering={enteringIds.has(msg.id)}
+                  />
+                ) : (
+                  <AssistantFeedRow
+                    key={msg.id}
+                    ctx={ctx}
+                    message={msg}
+                    streaming={activeRun?.assistantMessageId === msg.id}
+                    entering={enteringIds.has(msg.id)}
+                    canRegenerate={!activeRun && msg.id === lastAssistantId}
+                    onRegenerate={() => void regenerateLast()}
+                  />
+                ),
+              )}
+            </div>
+          )}
+        </div>
+
+        <button
+          type="button"
+          className={scrolledUp ? 'cag-jump-bottom cag-jump-bottom-visible' : 'cag-jump-bottom'}
+          aria-label="回到底部"
+          tabIndex={scrolledUp ? 0 : -1}
+          onClick={handleJumpToBottom}
+        >
+          <ArrowDown size={15} />
+        </button>
+      </div>
+
+      <div className="cag-prompt-bar">
+        {sendError ? <div className="cag-inline-error">{sendError}</div> : null}
+        {pendingAttachments.length > 0 ? (
+          <div className="cag-pending-attachments">
+            {pendingAttachments.map((att) => {
+              const attKey = `${att.kind}:${att.fileId ?? att.url ?? att.label ?? 'img'}`;
+              return (
+                <span key={attKey} className="cag-attachment-tag">
+                  <ImageIcon size={12} />
+                  <span>{att.label || '附带图片'}</span>
+                  <button
+                    type="button"
+                    className="cag-attachment-remove"
+                    aria-label="移除图片"
+                    onClick={() =>
+                      setPendingAttachments((prev) =>
+                        prev.filter(
+                          (item) => `${item.kind}:${item.fileId ?? item.url ?? item.label ?? 'img'}` !== attKey,
+                        ),
+                      )
+                    }
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              );
+            })}
+          </div>
+        ) : null}
+        <div className="cag-prompt-pill">
+          <textarea
+            ref={textareaRef}
+            className="cag-prompt-input"
+            rows={1}
+            value={draft}
+            placeholder={selectedModel ? '向 Agent 提问…' : '请先配置模型'}
+            disabled={!selectedModel || loading}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={handleKeyDown}
+          />
+          {activeRun ? (
+            <Button
+              variant="danger-soft"
+              size="sm"
+              isIconOnly
+              className="cag-prompt-btn"
+              onPress={handleStop}
+              aria-label="停止生成"
+            >
+              <Square size={12} />
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              size="sm"
+              isIconOnly
+              className="cag-prompt-btn"
+              isDisabled={!selectedModel || !draft.trim() || loading}
+              onPress={handleSubmit}
+              aria-label="发送"
+            >
+              <ArrowUp size={15} />
+            </Button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,43 @@
+{
+  "name": "cecilia-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Multi-provider AI Agent plugin for Cecilia built with Vercel AI SDK and @acidify/cecilia-plugin-sdk",
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "packageManager": "pnpm@12.26.0",
+  "engines": {
+    "node": ">=24.13.0",
+    "pnpm": ">=12 <13"
+  },
+  "scripts": {
+    "dev": "concurrently \"tsdown --watch\" \"vite build --mode development --watch\"",
+    "build:main": "tsdown",
+    "build:renderer": "vite build",
+    "build": "pnpm run build:main && pnpm run build:renderer",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome check --write ."
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.129",
+    "@ai-sdk/google": "^4.0.150",
+    "@ai-sdk/openai": "^4.0.145",
+    "@ai-sdk/openai-compatible": "^3.0.112",
+    "ai": "^7.1.23",
+    "lucide-react": "^1.97.0",
+    "marked": "^18.4.5",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@acidify/cecilia-plugin-sdk": "^0.29.0",
+    "@biomejs/biome": "2.6.4",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.3.0",
+    "concurrently": "^9.2.1",
+    "react": "19.3.1",
+    "tsdown": "^0.23.10",
+    "typescript": "7.0.2",
+    "vite": "8.3.5"
+  }
+}

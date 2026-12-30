@@ -1,0 +1,140 @@
+import { defineMainPlugin } from '@acidify/cecilia-plugin-sdk/main';
+import type { Peer } from '@acidify/cecilia-plugin-sdk/model';
+
+import { fetchProviderModels } from './main/providers.ts';
+import { AgentRunner } from './main/runner.ts';
+import { AgentStore, toSessionSummary } from './main/store.ts';
+import type {
+  AgentSettings,
+  CreateSessionInput,
+  FetchModelsInput,
+  RegenerateAgentInput,
+  RunAgentInput,
+  UpsertProviderInput,
+} from './types.ts';
+
+export default defineMainPlugin({
+  activate(ctx) {
+    const store = new AgentStore(ctx);
+    const runner = new AgentRunner(ctx, store);
+
+    ctx.subscriptions.add(() => {
+      runner.cancelAll();
+    });
+
+    const broadcastState = async () => {
+      const state = await store.getStateSnapshot();
+      ctx.rpc.emit('agent:event', { type: 'state:updated', state });
+      return state;
+    };
+
+    ctx.events.on('account:changed', () => {
+      void broadcastState();
+    });
+
+    ctx.rpc.handle('state.get', async () => {
+      return store.getStateSnapshot();
+    });
+
+    ctx.rpc.handle<UpsertProviderInput>('provider.upsert', async (input) => {
+      const state = await store.upsertProvider(input);
+      ctx.rpc.emit('agent:event', { type: 'state:updated', state });
+      return state;
+    });
+
+    ctx.rpc.handle<{ id: string }>('provider.delete', async ({ id }) => {
+      const state = await store.deleteProvider(id);
+      ctx.rpc.emit('agent:event', { type: 'state:updated', state });
+      return state;
+    });
+
+    ctx.rpc.handle<FetchModelsInput>('provider.fetchModels', async (input, signal) => {
+      const storedKey = input.providerId ? await store.getProviderApiKey(input.providerId) : undefined;
+      const apiKey = input.apiKey !== undefined && input.apiKey.trim() !== '' ? input.apiKey.trim() : storedKey;
+      const models = await fetchProviderModels(
+        ctx,
+        {
+          kind: input.kind,
+          baseUrl: input.baseUrl,
+          apiKey,
+        },
+        signal,
+      );
+      return { models };
+    });
+
+    ctx.rpc.handle<Partial<AgentSettings>>('settings.update', async (patch) => {
+      const state = await store.updateSettings(patch);
+      ctx.rpc.emit('agent:event', { type: 'state:updated', state });
+      return state;
+    });
+
+    ctx.rpc.handle<{ scope?: 'global' | 'chat' } | undefined>('sessions.list', async (input) => {
+      return store.listSessions(input?.scope);
+    });
+
+    ctx.rpc.handle<{ id: string }>('sessions.get', async ({ id }) => {
+      const session = await store.getSession(id);
+      return runner.hydrateSession(session);
+    });
+
+    ctx.rpc.handle<CreateSessionInput | undefined>('sessions.create', async (input) => {
+      const session = await store.createSession({
+        scope: input?.scope ?? 'global',
+        peer: input?.peer,
+        peerTitle: input?.peerTitle,
+        title: input?.title,
+      });
+      ctx.rpc.emit('agent:event', { type: 'session:updated', session: toSessionSummary(session) });
+      return session;
+    });
+
+    ctx.rpc.handle<{ peer: Peer; peerTitle?: string }>('sessions.getForChat', async ({ peer, peerTitle }) => {
+      const session = await store.getOrCreateChatSession(peer, peerTitle);
+      return runner.hydrateSession(session);
+    });
+
+    ctx.rpc.handle<{ id: string; title: string }>('sessions.rename', async ({ id, title }) => {
+      const session = await store.getSession(id);
+      if (!session) throw new Error('会话不存在');
+      session.title = title.trim() || session.title;
+      session.updatedAt = Date.now();
+      await store.saveSession(session);
+      const summary = toSessionSummary(session);
+      ctx.rpc.emit('agent:event', { type: 'session:updated', session: summary });
+      return summary;
+    });
+
+    ctx.rpc.handle<{ id: string }>('sessions.clear', async ({ id }) => {
+      runner.cancelSession(id);
+      const session = await store.getSession(id);
+      if (!session) throw new Error('会话不存在');
+      session.messages = [];
+      session.messageCount = 0;
+      session.updatedAt = Date.now();
+      await store.saveSession(session);
+      const summary = toSessionSummary(session);
+      ctx.rpc.emit('agent:event', { type: 'session:updated', session: summary });
+      return runner.hydrateSession(session);
+    });
+
+    ctx.rpc.handle<{ id: string }>('sessions.delete', async ({ id }) => {
+      runner.cancelSession(id);
+      await store.deleteSession(id);
+      ctx.rpc.emit('agent:event', { type: 'session:deleted', sessionId: id });
+      return { ok: true };
+    });
+
+    ctx.rpc.handle<RunAgentInput>('agent.run', async (input) => {
+      return runner.startRun(input);
+    });
+
+    ctx.rpc.handle<RegenerateAgentInput>('agent.regenerate', async (input) => {
+      return runner.regenerateLast(input);
+    });
+
+    ctx.rpc.handle<{ runId: string }>('agent.cancel', async ({ runId }) => {
+      return { cancelled: runner.cancel(runId) };
+    });
+  },
+});

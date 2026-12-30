@@ -1,0 +1,810 @@
+import type { MainExtensionContext } from '@acidify/cecilia-plugin-sdk/main';
+import {
+  type ChatMessage,
+  friendName,
+  groupName,
+  type MessageReaction,
+  memberName,
+  type Peer,
+  type ReadableMediaTarget,
+  type Scene,
+  type Segment,
+  samePeer,
+  searchMessageTypes,
+} from '@acidify/cecilia-plugin-sdk/model';
+import { tool } from 'ai';
+import { z } from 'zod';
+
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_MESSAGES_PER_FETCH = 120;
+
+const sceneSchema = z.enum(['friend', 'group', 'dataline']);
+
+type MediaResourceKind = 'img' | 'mface';
+
+const FULL_MEDIA_REF_RE = /^(friend|group|dataline)-(\d+)-(img|mface)-(\d+)-(\d+)$/;
+const SHORT_MEDIA_REF_RE = /^(img|mface)-(\d+)-(\d+)$/;
+
+function formatTimestamp(unixSeconds: number): string {
+  if (!unixSeconds || unixSeconds <= 0) return '未知时间';
+  const date = new Date(unixSeconds * 1000);
+  if (Number.isNaN(date.getTime())) return '未知时间';
+  const y = date.getFullYear();
+  const mo = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  const h = String(date.getHours()).padStart(2, '0');
+  const mi = String(date.getMinutes()).padStart(2, '0');
+  return `${y}-${mo}-${d} ${h}:${mi}`;
+}
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readNonEmptyString(record: Record<string, unknown>, key: string): string | undefined {
+  const value = record[key];
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeHttpUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  const candidate = trimmed.startsWith('//')
+    ? `https:${trimmed}`
+    : /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : /^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[:/?#].*)?$/i.test(trimmed)
+        ? `https://${trimmed}`
+        : undefined;
+  if (!candidate) return undefined;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.href;
+  } catch {
+    // Ignore malformed URLs.
+  }
+  return undefined;
+}
+
+function decodeBase64Utf8(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const decoded = Buffer.from(raw, 'base64').toString('utf8').trim();
+    return decoded.length > 0 ? decoded : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function formatLightAppForModel(appName: string, payload: string): string {
+  let root: Record<string, unknown> | null = null;
+  try {
+    const parsed: unknown = JSON.parse(payload);
+    if (isJsonRecord(parsed)) root = parsed;
+  } catch {
+    // Ignore malformed JSON payloads.
+  }
+
+  if (!root) {
+    return `[卡片 ${appName || '小程序'}]`;
+  }
+
+  const resolvedApp = readNonEmptyString(root, 'app') ?? appName;
+  const prompt = readNonEmptyString(root, 'prompt');
+  const meta = isJsonRecord(root.meta) ? root.meta : null;
+
+  // Group announcement card (`com.tencent.mannounce`)
+  if (resolvedApp === 'com.tencent.mannounce' && meta && isJsonRecord(meta.mannounce)) {
+    const ann = meta.mannounce;
+    const title = decodeBase64Utf8(readNonEmptyString(ann, 'title')) ?? '群公告';
+    const content = decodeBase64Utf8(readNonEmptyString(ann, 'text')) ?? prompt ?? '';
+    const compact = content.replace(/\s+/g, ' ').slice(0, 300);
+    return compact ? `[群公告 ${title}: ${compact}]` : `[群公告 ${title}]`;
+  }
+
+  let source: string | undefined;
+  let title: string | undefined;
+  let desc: string | undefined;
+  let url: string | undefined;
+
+  if (meta) {
+    if (isJsonRecord(meta.detail_1)) {
+      const d = meta.detail_1;
+      source = readNonEmptyString(d, 'title');
+      title = readNonEmptyString(d, 'desc') ?? source;
+      url = normalizeHttpUrl(readNonEmptyString(d, 'qqdocurl')) ?? normalizeHttpUrl(readNonEmptyString(d, 'url'));
+    } else if (isJsonRecord(meta.news)) {
+      const n = meta.news;
+      source = readNonEmptyString(n, 'tag');
+      title = readNonEmptyString(n, 'title') ?? readNonEmptyString(n, 'desc');
+      desc = readNonEmptyString(n, 'desc');
+      url = normalizeHttpUrl(readNonEmptyString(n, 'pcJumpUrl')) ?? normalizeHttpUrl(readNonEmptyString(n, 'jumpUrl'));
+    } else if (isJsonRecord(meta.miniapp)) {
+      const m = meta.miniapp;
+      source = readNonEmptyString(m, 'source');
+      title = readNonEmptyString(m, 'title');
+      url = normalizeHttpUrl(readNonEmptyString(m, 'jumpUrl'));
+    } else if (isJsonRecord(meta.music)) {
+      const m = meta.music;
+      source = readNonEmptyString(m, 'tag') ?? '音乐';
+      title = readNonEmptyString(m, 'title');
+      desc = readNonEmptyString(m, 'desc');
+      url = normalizeHttpUrl(readNonEmptyString(m, 'jumpUrl'));
+    } else if (isJsonRecord(meta.feed)) {
+      const f = meta.feed;
+      source = readNonEmptyString(f, 'tagName') ?? '动态';
+      title = readNonEmptyString(f, 'title') ?? readNonEmptyString(f, 'content');
+      desc = readNonEmptyString(f, 'forwardMessage');
+      url = normalizeHttpUrl(readNonEmptyString(f, 'pcJumpUrl')) ?? normalizeHttpUrl(readNonEmptyString(f, 'jumpUrl'));
+    } else if (isJsonRecord(meta.contact)) {
+      const c = meta.contact;
+      source = readNonEmptyString(c, 'tag') ?? '名片';
+      title = readNonEmptyString(c, 'nickname');
+      desc = readNonEmptyString(c, 'contact');
+      url = normalizeHttpUrl(readNonEmptyString(c, 'legacyUrl')) ?? normalizeHttpUrl(readNonEmptyString(c, 'jumpUrl'));
+    } else {
+      // Generic fallback across unknown `meta.*` sub-objects.
+      for (const entry of Object.values(meta)) {
+        if (!isJsonRecord(entry)) continue;
+        source ??=
+          readNonEmptyString(entry, 'tag') ??
+          readNonEmptyString(entry, 'source') ??
+          readNonEmptyString(entry, 'tagName');
+        title ??=
+          readNonEmptyString(entry, 'title') ??
+          readNonEmptyString(entry, 'nickname') ??
+          readNonEmptyString(entry, 'desc');
+        desc ??=
+          readNonEmptyString(entry, 'desc') ??
+          readNonEmptyString(entry, 'content') ??
+          readNonEmptyString(entry, 'summary');
+        url ??=
+          normalizeHttpUrl(readNonEmptyString(entry, 'qqdocurl')) ??
+          normalizeHttpUrl(readNonEmptyString(entry, 'pcJumpUrl')) ??
+          normalizeHttpUrl(readNonEmptyString(entry, 'jumpUrl')) ??
+          normalizeHttpUrl(readNonEmptyString(entry, 'url'));
+      }
+    }
+  }
+
+  const fields: string[] = [];
+  if (title) fields.push(`标题="${title.slice(0, 140)}"`);
+  if (desc && desc !== title) fields.push(`摘要="${desc.replace(/\s+/g, ' ').slice(0, 160)}"`);
+  if (url) fields.push(`链接=${url}`);
+  if (fields.length === 0 && prompt) {
+    fields.push(prompt.slice(0, 160));
+  }
+
+  const label = source || resolvedApp || '小程序';
+  return fields.length > 0 ? `[卡片/${label} ${fields.join(' ')}]` : `[卡片/${label}]`;
+}
+
+function formatReactionsForModel(reactions: readonly MessageReaction[]): string[] | undefined {
+  if (!reactions || reactions.length === 0) return undefined;
+  return reactions.map((r) => {
+    let icon = `face:${r.code}`;
+    if (r.type === 2) {
+      const codePoint = Number(r.code);
+      if (Number.isInteger(codePoint) && codePoint > 0 && codePoint <= 0x10ffff) {
+        try {
+          icon = String.fromCodePoint(codePoint);
+        } catch {
+          icon = `emoji:${r.code}`;
+        }
+      }
+    }
+    return `${icon}×${r.count}${r.isAdded ? '(我)' : ''}`;
+  });
+}
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function buildMediaRef(
+  peer: Peer,
+  kind: MediaResourceKind,
+  seq: number | null,
+  order: number,
+  activePeer?: Peer,
+  fallbackId?: number,
+): { displayRef: string; fullRef: string } {
+  const seqPart = seq !== null ? String(seq) : `local${fallbackId ?? 0}`;
+  const shortRef = `${kind}-${seqPart}-${order}`;
+  const fullRef = `${peer.scene}-${peer.uin}-${shortRef}`;
+  const omitPeer = Boolean(activePeer && samePeer(peer, activePeer));
+  return {
+    displayRef: omitPeer ? shortRef : fullRef,
+    fullRef,
+  };
+}
+
+interface FormatSegmentOptions {
+  peer?: Peer;
+  seq?: number | null;
+  messageId?: number;
+  activePeer?: Peer;
+  mediaRefs?: Map<string, ReadableMediaTarget>;
+  inReplyPreview?: boolean;
+}
+
+export function formatSegmentsForModel(segments: readonly Segment[], options: FormatSegmentOptions = {}): string {
+  const parts: string[] = [];
+  let imgOrder = 0;
+  let mfaceOrder = 0;
+
+  for (const seg of segments) {
+    switch (seg.type) {
+      case 'text':
+        parts.push(seg.text);
+        break;
+      case 'mention':
+        parts.push(seg.uin === null ? '@全体成员' : `${seg.name}(${seg.uin})`);
+        break;
+      case 'face':
+        parts.push(seg.summary || `[表情:${seg.faceId}]`);
+        break;
+      case 'reply': {
+        const sender = seg.senderName ? `${seg.senderName}(${seg.senderUin})` : String(seg.senderUin);
+        const preview = formatSegmentsForModel(seg.segments, { inReplyPreview: true }).slice(0, 80);
+        parts.push(`[回复 seq=${seg.seq} ${sender}: ${preview}] `);
+        break;
+      }
+      case 'image': {
+        if (options.inReplyPreview || !options.peer) {
+          parts.push(`[图片${seg.subType === 'sticker' ? '(动画表情)' : ''}${seg.summary ? ` ${seg.summary}` : ''}]`);
+          break;
+        }
+        imgOrder += 1;
+        const { displayRef, fullRef } = buildMediaRef(
+          options.peer,
+          'img',
+          options.seq ?? null,
+          imgOrder,
+          options.activePeer,
+          options.messageId,
+        );
+        const target: ReadableMediaTarget = { type: 'image', fileId: seg.fileId };
+        options.mediaRefs?.set(displayRef, target);
+        options.mediaRefs?.set(fullRef, target);
+        parts.push(
+          `[图片${seg.subType === 'sticker' ? '(动画表情)' : ''} id=${displayRef}${seg.summary ? ` 摘要=${seg.summary}` : ''}]`,
+        );
+        break;
+      }
+      case 'market-face': {
+        if (options.inReplyPreview || !options.peer) {
+          parts.push(`[商城表情${seg.summary ? ` ${seg.summary}` : ''}]`);
+          break;
+        }
+        mfaceOrder += 1;
+        const { displayRef, fullRef } = buildMediaRef(
+          options.peer,
+          'mface',
+          options.seq ?? null,
+          mfaceOrder,
+          options.activePeer,
+          options.messageId,
+        );
+        const target: ReadableMediaTarget = { type: 'market-face', url: seg.url };
+        options.mediaRefs?.set(displayRef, target);
+        options.mediaRefs?.set(fullRef, target);
+        parts.push(`[商城表情${seg.summary ? ` ${seg.summary}` : ''} id=${displayRef}]`);
+        break;
+      }
+      case 'record':
+        parts.push(`[语音 ${seg.duration}s]`);
+        break;
+      case 'video':
+        parts.push(`[视频 ${seg.duration}s ${seg.width}x${seg.height}]`);
+        break;
+      case 'file':
+        parts.push(`[文件 ${seg.name} (${formatFileSize(seg.size)})]`);
+        break;
+      case 'forward':
+        parts.push(
+          `[合并转发: ${seg.title || seg.summary}${seg.preview.length > 0 ? ` | ${seg.preview.slice(0, 4).join(' / ')}` : ''}]`,
+        );
+        break;
+      case 'light-app':
+        parts.push(formatLightAppForModel(seg.appName, seg.payload));
+        break;
+      case 'markdown':
+        parts.push(seg.content);
+        break;
+      case 'nudge':
+        parts.push(`[拍一拍: ${seg.senderName} ${seg.action} ${seg.receiverName} ${seg.suffix}]`);
+        break;
+      case 'group-member-increase':
+        parts.push(`[入群: ${seg.userName}(${seg.userUin})]`);
+        break;
+      case 'group-mute':
+        parts.push(seg.duration > 0 ? `[禁言: ${seg.userName} ${seg.duration}s]` : `[解除禁言: ${seg.userName}]`);
+        break;
+      case 'group-whole-mute':
+        parts.push(seg.isMute ? '[开启全员禁言]' : '[关闭全员禁言]');
+        break;
+      case 'group-essence':
+        parts.push(`[${seg.isSet ? '设为精华' : '移出精华'} seq=${seg.seq}]`);
+        break;
+      case 'unknown':
+        parts.push(seg.summary || '[未知消息]');
+        break;
+    }
+  }
+  return parts.join('').trim();
+}
+
+function formatMessageRecord(
+  msg: ChatMessage,
+  activePeer: Peer | undefined,
+  mediaRefs: Map<string, ReadableMediaTarget>,
+) {
+  const reactions = formatReactionsForModel(msg.reactions);
+  return {
+    seq: msg.seq,
+    time: formatTimestamp(msg.time),
+    senderUin: msg.sender.uin,
+    senderName: msg.sender.name || String(msg.sender.uin),
+    outgoing: msg.outgoing,
+    status: msg.status,
+    content:
+      msg.status === 'recalled'
+        ? '[消息已撤回]'
+        : formatSegmentsForModel(msg.segments, {
+            peer: msg.peer,
+            seq: msg.seq,
+            messageId: msg.id,
+            activePeer,
+            mediaRefs,
+          }),
+    ...(reactions ? { reactions } : {}),
+  };
+}
+
+async function resolveMediaRefFromStore(
+  ctx: MainExtensionContext,
+  ref: string,
+  activePeer: Peer | undefined,
+  signal?: AbortSignal,
+): Promise<ReadableMediaTarget | null> {
+  let peer: Peer;
+  let kind: MediaResourceKind;
+  let seq: number;
+  let order: number;
+
+  const fullMatch = FULL_MEDIA_REF_RE.exec(ref);
+  if (fullMatch) {
+    peer = { scene: fullMatch[1] as Scene, uin: Number(fullMatch[2]) };
+    kind = fullMatch[3] as MediaResourceKind;
+    seq = Number(fullMatch[4]);
+    order = Number(fullMatch[5]);
+  } else {
+    const shortMatch = SHORT_MEDIA_REF_RE.exec(ref);
+    if (!shortMatch || !activePeer) return null;
+    peer = activePeer;
+    kind = shortMatch[1] as MediaResourceKind;
+    seq = Number(shortMatch[2]);
+    order = Number(shortMatch[3]);
+  }
+
+  if (order <= 0 || seq <= 0) return null;
+
+  const page = await ctx.chat.getMessagesAround(peer, seq, { signal });
+  const targetMsg = page.messages.find((m) => m.seq === seq);
+  if (!targetMsg) return null;
+
+  let seen = 0;
+  for (const seg of targetMsg.segments) {
+    if (kind === 'img' && seg.type === 'image') {
+      seen += 1;
+      if (seen === order) {
+        return { type: 'image', fileId: seg.fileId };
+      }
+    } else if (kind === 'mface' && seg.type === 'market-face') {
+      seen += 1;
+      if (seen === order) {
+        return { type: 'market-face', url: seg.url };
+      }
+    }
+  }
+  return null;
+}
+
+function matchesKeyword(query: string | undefined, fields: readonly (string | number | undefined)[]): boolean {
+  const q = query?.trim().toLowerCase();
+  if (!q) return true;
+  return fields.some((field) =>
+    String(field ?? '')
+      .toLowerCase()
+      .includes(q),
+  );
+}
+
+export function createCeciliaReadOnlyTools(ctx: MainExtensionContext, activePeer?: Peer) {
+  const mediaRefs = new Map<string, ReadableMediaTarget>();
+
+  return {
+    get_account_info: tool({
+      description: '获取当前登录的 QQ 账号信息与在线状态。',
+      inputSchema: z.object({}),
+      execute: async () => {
+        const snapshot = ctx.account.getSnapshot();
+        const status = ctx.account.getStatus();
+        return {
+          online: snapshot.online,
+          login: status.login,
+          self: snapshot.self,
+          unreadTotal: status.unread,
+          activePeer: activePeer ?? null,
+        };
+      },
+    }),
+
+    list_conversations: tool({
+      description:
+        '列出最近会话（好友、群聊、数据线），支持按关键词或场景过滤，返回会话标题、peer（scene 与 uin）、未读数及最新消息摘要。',
+      inputSchema: z.object({
+        query: z.string().optional().describe('按会话名称、QQ号/群号或最新摘要筛选'),
+        scene: sceneSchema.optional().describe('只返回指定类型的会话：friend / group / dataline'),
+        onlyUnread: z.boolean().optional().describe('是否仅返回有未读消息的会话'),
+        limit: z.number().int().min(1).max(60).optional().describe('最多返回条数，默认 25'),
+      }),
+      execute: async ({ query, scene, onlyUnread, limit = 25 }, { abortSignal }) => {
+        const all = await ctx.chat.listConversations(abortSignal);
+        const filtered = all
+          .filter((conv) => !scene || conv.peer.scene === scene)
+          .filter((conv) => !onlyUnread || conv.unread > 0)
+          .filter((conv) => matchesKeyword(query, [conv.name, conv.peer.uin, conv.summary]))
+          .slice(0, limit);
+
+        return {
+          totalMatched: filtered.length,
+          conversations: filtered.map((conv) => ({
+            scene: conv.peer.scene,
+            uin: conv.peer.uin,
+            name: conv.name,
+            unread: conv.unread,
+            pinned: conv.pinned,
+            muted: conv.muted,
+            atMeSeq: conv.atMeSeq || undefined,
+            replyMeSeq: conv.replyMeSeq || undefined,
+            lastTime: formatTimestamp(conv.time),
+            summary: conv.summary,
+          })),
+        };
+      },
+    }),
+
+    get_recent_messages: tool({
+      description:
+        '读取指定会话（好友/群聊/数据线）的近期聊天记录。若不传 scene/uin 且当前处于某聊天侧栏上下文，将默认读取当前会话。',
+      inputSchema: z.object({
+        scene: sceneSchema.optional().describe('会话类型：friend / group / dataline'),
+        uin: z.number().int().optional().describe('好友 QQ 号或群号'),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_MESSAGES_PER_FETCH)
+          .optional()
+          .describe('希望读取的消息条数，默认 40，最多 120'),
+        cursor: z.number().int().nullable().optional().describe('可选分页游标，用于继续向上翻更早的消息'),
+      }),
+      execute: async ({ scene, uin, limit = 40, cursor = null }, { abortSignal }) => {
+        const target: Peer | undefined = scene && typeof uin === 'number' ? { scene, uin } : activePeer;
+        if (!target) {
+          throw new Error('缺少会话标识（scene 与 uin），请先通过 list_conversations 查找到目标会话。');
+        }
+
+        const collected: ChatMessage[] = [];
+        let nextCursor: number | null = cursor;
+        let hasMore = true;
+        let pages = 0;
+
+        while (collected.length < limit && hasMore && pages < 5) {
+          const page = await ctx.chat.getMessages(target, { cursor: nextCursor, signal: abortSignal });
+          pages += 1;
+          if (page.messages.length === 0) {
+            hasMore = false;
+            nextCursor = null;
+            break;
+          }
+          // Prepend older pages so messages stay chronological (oldest -> newest).
+          collected.unshift(...page.messages);
+          hasMore = page.hasMore;
+          nextCursor = page.nextCursor;
+          if (!nextCursor) break;
+        }
+
+        const trimmed = collected.slice(-limit);
+        const conv = await ctx.chat.getConversation(target, abortSignal);
+        return {
+          peer: target,
+          conversationName: conv?.name ?? String(target.uin),
+          count: trimmed.length,
+          hasMore,
+          nextCursor,
+          messages: trimmed.map((msg) => formatMessageRecord(msg, activePeer, mediaRefs)),
+        };
+      },
+    }),
+
+    get_messages_around: tool({
+      description: '读取指定会话中某条消息序号（seq）前后的上下文记录，适合定位引用消息或搜索命中后的完整对话上下文。',
+      inputSchema: z.object({
+        scene: sceneSchema.optional().describe('会话类型：friend / group / dataline'),
+        uin: z.number().int().optional().describe('好友 QQ 号或群号'),
+        seq: z.number().int().positive().describe('目标消息的 seq 序号'),
+      }),
+      execute: async ({ scene, uin, seq }, { abortSignal }) => {
+        const target: Peer | undefined = scene && typeof uin === 'number' ? { scene, uin } : activePeer;
+        if (!target) {
+          throw new Error('缺少会话标识（scene 与 uin）。');
+        }
+        const page = await ctx.chat.getMessagesAround(target, seq, { signal: abortSignal });
+        return {
+          peer: target,
+          targetSeq: seq,
+          hasOlder: page.hasOlder,
+          hasNewer: page.hasNewer,
+          messages: page.messages.map((msg) => formatMessageRecord(msg, activePeer, mediaRefs)),
+        };
+      },
+    }),
+
+    search_messages: tool({
+      description: '全文搜索本地聊天记录，可跨全部会话或限定单个会话，支持按消息类型、发送者 QQ 号和时间范围筛选。',
+      inputSchema: z.object({
+        query: z.string().describe('搜索关键词；若仅按类型或发送者筛选可传空字符串'),
+        scene: sceneSchema.optional().describe('可选：限定会话类型（需与 uin 同时传入）'),
+        uin: z.number().int().optional().describe('可选：限定会话 QQ 号或群号'),
+        type: z.enum(searchMessageTypes).optional().describe('可选：消息类型 all/image/video/file/record/forward/link'),
+        senderUin: z.number().int().optional().describe('可选：仅匹配该发送者 QQ 号'),
+        startTime: z.number().int().optional().describe('可选：起始 Unix 时间戳（秒）'),
+        endTime: z.number().int().optional().describe('可选：结束 Unix 时间戳（秒）'),
+        limit: z.number().int().min(1).max(40).optional().describe('最多返回命中条数，默认 20'),
+      }),
+      execute: async ({ query, scene, uin, type, senderUin, startTime, endTime, limit = 20 }, { abortSignal }) => {
+        const peer: Peer | undefined = scene && typeof uin === 'number' ? { scene, uin } : undefined;
+        const normalizeSeconds = (ts: number) => (ts > 1e11 ? Math.floor(ts / 1000) : Math.floor(ts));
+        let normalizedStart = typeof startTime === 'number' ? normalizeSeconds(startTime) : undefined;
+        let normalizedEnd = typeof endTime === 'number' ? normalizeSeconds(endTime) : undefined;
+
+        // Cecilia's `messages.search` requires startTime and endTime to either both be omitted or both set with end > start.
+        if (normalizedStart !== undefined && normalizedEnd === undefined) {
+          normalizedEnd = Math.max(normalizedStart + 1, Math.floor(Date.now() / 1000) + 60);
+        } else if (normalizedStart === undefined && normalizedEnd !== undefined) {
+          normalizedStart = 0;
+        }
+        if (normalizedStart !== undefined && normalizedEnd !== undefined && normalizedEnd <= normalizedStart) {
+          throw new Error('结束时间必须晚于起始时间。');
+        }
+
+        const page = await ctx.chat.searchMessages({
+          query,
+          peer,
+          type,
+          senderUins: typeof senderUin === 'number' ? [senderUin] : undefined,
+          startTime: normalizedStart,
+          endTime: normalizedEnd,
+          limit,
+          signal: abortSignal,
+        });
+
+        const convCache = new Map<string, string>();
+        const resolveConvName = async (target: Peer): Promise<string> => {
+          const key = `${target.scene}:${target.uin}`;
+          const cached = convCache.get(key);
+          if (cached !== undefined) return cached;
+          const conv = await ctx.chat.getConversation(target, abortSignal);
+          const name = conv?.name ?? String(target.uin);
+          convCache.set(key, name);
+          return name;
+        };
+
+        const hits = await Promise.all(
+          page.items.map(async (item) => ({
+            scene: item.peer.scene,
+            uin: item.peer.uin,
+            conversationName: await resolveConvName(item.peer),
+            seq: item.seq,
+            time: formatTimestamp(item.time),
+            senderUin: item.sender.uin,
+            senderName: item.sender.name || String(item.sender.uin),
+            outgoing: item.outgoing,
+            content:
+              formatSegmentsForModel(item.segments, {
+                peer: item.peer,
+                seq: item.seq,
+                messageId: item.id,
+                activePeer,
+                mediaRefs,
+              }) || item.text,
+          })),
+        );
+
+        return {
+          indexing: page.indexing,
+          count: hits.length,
+          hasMore: Boolean(page.nextCursor),
+          hits,
+        };
+      },
+    }),
+
+    list_friends: tool({
+      description: '列出或按关键词查找好友列表（备注、昵称、QQ 号、分组）。',
+      inputSchema: z.object({
+        query: z.string().optional().describe('按备注、昵称、QID、分组或 QQ 号模糊筛选'),
+        limit: z.number().int().min(1).max(60).optional().describe('最多返回条数，默认 30'),
+      }),
+      execute: async ({ query, limit = 30 }, { abortSignal }) => {
+        const friends = await ctx.contacts.listFriends(abortSignal);
+        const filtered = friends
+          .filter((f) => matchesKeyword(query, [f.remark, f.nickname, f.uin, f.qid, f.category]))
+          .slice(0, limit);
+        return {
+          total: friends.length,
+          returned: filtered.length,
+          friends: filtered.map((f) => ({
+            uin: f.uin,
+            displayName: friendName(f),
+            nickname: f.nickname,
+            remark: f.remark || undefined,
+            category: f.category || undefined,
+            specialCare: f.specialCare || undefined,
+          })),
+        };
+      },
+    }),
+
+    list_groups: tool({
+      description: '列出或按关键词查找群聊列表（群名、群备注、群号、人数、群公告摘要）。',
+      inputSchema: z.object({
+        query: z.string().optional().describe('按群名称、群备注或群号筛选'),
+        limit: z.number().int().min(1).max(60).optional().describe('最多返回条数，默认 30'),
+      }),
+      execute: async ({ query, limit = 30 }, { abortSignal }) => {
+        const groups = await ctx.contacts.listGroups(abortSignal);
+        const filtered = groups.filter((g) => matchesKeyword(query, [g.name, g.remark, g.uin])).slice(0, limit);
+        return {
+          total: groups.length,
+          returned: filtered.length,
+          groups: filtered.map((g) => ({
+            uin: g.uin,
+            displayName: groupName(g),
+            name: g.name,
+            remark: g.remark || undefined,
+            memberCount: g.memberCount,
+            msgMask: g.msgMask,
+            announcement: g.announcement ? g.announcement.slice(0, 120) : undefined,
+          })),
+        };
+      },
+    }),
+
+    get_group_members: tool({
+      description: '获取指定群的成员列表（群名片、昵称、QQ 号、角色、群头衔、最近发言时间），支持按关键词筛选。',
+      inputSchema: z.object({
+        groupUin: z.number().int().optional().describe('群号；若当前处于群聊上下文可省略'),
+        query: z.string().optional().describe('按群名片、昵称、头衔或 QQ 号筛选'),
+        limit: z.number().int().min(1).max(80).optional().describe('最多返回条数，默认 40'),
+      }),
+      execute: async ({ groupUin, query, limit = 40 }, { abortSignal }) => {
+        const targetGroupUin = groupUin ?? (activePeer?.scene === 'group' ? activePeer.uin : undefined);
+        if (!targetGroupUin) {
+          throw new Error('缺少群号 groupUin。');
+        }
+        const members = await ctx.contacts.getGroupMembers(targetGroupUin, abortSignal);
+        const filtered = members
+          .filter((m) => matchesKeyword(query, [m.card, m.nickname, m.uin, m.title, m.role]))
+          .slice(0, limit);
+        return {
+          groupUin: targetGroupUin,
+          totalMembers: members.length,
+          returned: filtered.length,
+          members: filtered.map((m) => ({
+            uin: m.uin,
+            displayName: memberName(m),
+            card: m.card || undefined,
+            nickname: m.nickname,
+            role: m.role,
+            title: m.title || undefined,
+            level: m.level,
+            lastSpokeAt: formatTimestamp(m.lastSpokeAt),
+          })),
+        };
+      },
+    }),
+
+    inspect_image: tool({
+      description:
+        '读取聊天记录中的图片或商城表情供多模态模型直接查看。优先传消息中的短资源 id（如 img-123-1 或 group-10001-img-123-1）；也可传外部图片 url。',
+      inputSchema: z.object({
+        id: z
+          .string()
+          .optional()
+          .describe(
+            '消息中标注的图片资源 id，格式为 [scene]-[uin]-[img|mface]-[seq]-[order] 或当前会话简写 [img|mface]-[seq]-[order]',
+          ),
+        url: z.string().optional().describe('外部图片 URL（非聊天图片时使用）'),
+      }),
+      execute: async ({ id, url }, { abortSignal }) => {
+        let target: ReadableMediaTarget | null = null;
+        const trimmedId = id?.trim();
+
+        if (trimmedId) {
+          target =
+            mediaRefs.get(trimmedId) ?? (await resolveMediaRefFromStore(ctx, trimmedId, activePeer, abortSignal));
+          if (!target) {
+            throw new Error(`未找到图片资源 ${trimmedId}，请确认 id 来自已读取的聊天记录。`);
+          }
+        } else if (url?.trim()) {
+          target = { type: 'url', url: url.trim() };
+        } else {
+          throw new Error('需要提供 id 或 url 之一。');
+        }
+
+        const media = await ctx.media.read(target, { maxBytes: MAX_IMAGE_BYTES, signal: abortSignal });
+        const base64 = Buffer.from(media.data.buffer, media.data.byteOffset, media.data.byteLength).toString('base64');
+        return {
+          id: trimmedId,
+          mimeType: media.mimeType,
+          bytes: media.data.byteLength,
+          fileName: media.fileName,
+          base64,
+        };
+      },
+      toModelOutput: ({ output }) => ({
+        type: 'content',
+        value: [
+          {
+            type: 'text',
+            text: `已读取图片${output.id ? ` ${output.id}` : ''}（${output.mimeType}，${formatFileSize(output.bytes)}${output.fileName ? `，${output.fileName}` : ''}）`,
+          },
+          {
+            type: 'file',
+            mediaType: output.mimeType,
+            data: { type: 'data', data: output.base64 },
+          },
+        ],
+      }),
+    }),
+  };
+}
+
+export function summarizeToolResult(toolName: string, output: unknown): string {
+  if (!output || typeof output !== 'object') return '已完成';
+  const obj = output as Record<string, unknown>;
+  switch (toolName) {
+    case 'get_account_info': {
+      const self = obj.self as { nickname?: string; uin?: number } | null | undefined;
+      return self ? `${self.nickname ?? ''} (${self.uin ?? ''})`.trim() : obj.online ? '在线' : '离线';
+    }
+    case 'list_conversations':
+      return `找到 ${String(obj.totalMatched ?? 0)} 个会话`;
+    case 'get_recent_messages':
+      return `读取 ${String(obj.conversationName ?? '')} 的 ${String(obj.count ?? 0)} 条消息`;
+    case 'get_messages_around':
+      return `读取 seq=${String(obj.targetSeq ?? '')} 周边 ${Array.isArray(obj.messages) ? obj.messages.length : 0} 条消息`;
+    case 'search_messages':
+      return `命中 ${String(obj.count ?? 0)} 条消息`;
+    case 'list_friends':
+      return `返回 ${String(obj.returned ?? 0)} / ${String(obj.total ?? 0)} 位好友`;
+    case 'list_groups':
+      return `返回 ${String(obj.returned ?? 0)} / ${String(obj.total ?? 0)} 个群聊`;
+    case 'get_group_members':
+      return `返回 ${String(obj.returned ?? 0)} / ${String(obj.totalMembers ?? 0)} 位群成员`;
+    case 'inspect_image':
+      return `已读取${obj.id ? ` ${String(obj.id)}` : '图片'} (${String(obj.mimeType ?? 'image')})`;
+    default:
+      return '已完成';
+  }
+}
