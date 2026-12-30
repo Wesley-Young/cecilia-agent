@@ -11,14 +11,14 @@ import { useWorkspaceStore, workspaceStore } from './workspace-store.ts';
 
 const GLOBAL_STARTERS: readonly AgentChatStarter[] = [
   { label: '速览未读消息', prompt: '看看现在有哪些未读会话，挑值得关注的群聊和私聊速览一下重点。' },
-  { label: '翻找最近链接', prompt: '搜一下最近聊天里大家分享过的链接，按话题或时间列个清单并附上原消息引用。' },
-  { label: '跨会话搜记录', prompt: '在全部聊天记录里搜一下关于「」的内容，汇总相关对话并附上跳转引用。' },
+  { label: '翻找最近链接', prompt: '搜一下最近聊天里大家分享过的链接，按话题或时间列个清单并加上跳转链接。' },
+  { label: '跨会话搜记录', prompt: '在全部聊天记录里搜一下关于「」的内容，汇总相关对话并加上跳转链接。' },
 ];
 
 const CHAT_STARTERS: readonly AgentChatStarter[] = [
-  { label: '速览最近聊天', prompt: '看看这个会话最近 50 条消息都在聊什么，按话题速览重点，关键消息附上跳转引用。' },
-  { label: '整理链接与文件', prompt: '翻一下近期聊天里分享的链接、工具或文件，整理成清单并附上原消息引用。' },
-  { label: '翻找历史记录', prompt: '翻一下这里之前聊过「」的记录，梳理来龙去脉并附上原消息引用。' },
+  { label: '速览最近聊天', prompt: '看看这个会话最近 50 条消息都在聊什么，按话题速览重点，关键处加上跳转链接。' },
+  { label: '整理链接与文件', prompt: '翻一下近期聊天里分享的链接、工具或文件，整理成清单并加上跳转链接。' },
+  { label: '翻找历史记录', prompt: '翻一下这里之前聊过「」的记录，梳理来龙去脉并加上跳转链接。' },
 ];
 
 interface IndicatorState {

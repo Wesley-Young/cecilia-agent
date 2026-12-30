@@ -24,9 +24,9 @@ const MAX_COPILOT_WIDTH = 520;
 const CLOSE_TRANSITION_MS = 200;
 
 const COPILOT_STARTERS: readonly AgentChatStarter[] = [
-  { label: '速览最近聊天', prompt: '看看这个会话最近 50 条消息都在聊什么，按话题速览重点，关键消息附上跳转引用。' },
-  { label: '整理链接与文件', prompt: '翻一下近期聊天里分享的链接、工具或文件，整理成清单并附上原消息引用。' },
-  { label: '翻找历史记录', prompt: '翻一下这里之前聊过「」的记录，梳理来龙去脉并附上原消息引用。' },
+  { label: '速览最近聊天', prompt: '看看这个会话最近 50 条消息都在聊什么，按话题速览重点，关键处加上跳转链接。' },
+  { label: '整理链接与文件', prompt: '翻一下近期聊天里分享的链接、工具或文件，整理成清单并加上跳转链接。' },
+  { label: '翻找历史记录', prompt: '翻一下这里之前聊过「」的记录，梳理来龙去脉并加上跳转链接。' },
 ];
 
 function readSavedCopilotWidth(): number {
