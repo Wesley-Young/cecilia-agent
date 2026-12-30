@@ -12,7 +12,7 @@ import {
   TextField,
   toast,
 } from '@acidify/cecilia-plugin-sdk/ui';
-import { KeyRound, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 
 import {
@@ -305,13 +305,6 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
                   <span className="cag-provider-kind">{PROVIDER_KIND_LABELS[provider.kind]}</span>
                 </div>
                 <div className="cag-provider-url">{provider.baseUrl}</div>
-                <div className="cag-provider-meta">
-                  <span className="cag-provider-key-state">
-                    <KeyRound size={12} />
-                    <span>{provider.hasApiKey ? '已设密钥' : '无密钥'}</span>
-                  </span>
-                  <span className="cag-provider-count">{provider.models.length} 个模型</span>
-                </div>
               </div>
               <div className="cag-provider-actions">
                 <Switch
@@ -348,15 +341,14 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
 
   const promptContent = (
     <div className="cag-settings-section">
-      <div className="cag-form-stack">
-        <TextArea label="附加系统提示词" value={systemPrompt} onChange={setSystemPrompt} placeholder="可选" rows={6} />
-
-        <div className="cag-runtime-footer">
-          <Button variant="primary" size="sm" isPending={savingPrompt} onPress={() => void handleSavePrompt()}>
-            保存
-          </Button>
-        </div>
-      </div>
+      <TextArea
+        label="附加系统提示词"
+        value={systemPrompt}
+        onChange={setSystemPrompt}
+        placeholder="可选"
+        rows={12}
+        className="cag-prompt-editor"
+      />
     </div>
   );
 
@@ -379,7 +371,11 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
             <Plus size={14} />
             <span>添加供应商</span>
           </Button>
-        ) : null}
+        ) : (
+          <Button variant="primary" size="sm" isPending={savingPrompt} onPress={() => void handleSavePrompt()}>
+            保存
+          </Button>
+        )}
       </div>
 
       {tab === 'providers' ? providersContent : promptContent}
