@@ -26,6 +26,7 @@ import type {
   AgentStateSnapshot,
   AgentStreamEvent,
   AgentToolCallRecord,
+  AgentUsage,
   RegenerateAgentInput,
   RunAgentInput,
   RunAgentOutput,
@@ -186,6 +187,50 @@ function groupMessageParts(parts: readonly AgentMessagePart[]): FeedRenderBlock[
 
 function formatDurationMs(durationMs: number): string {
   return durationMs < 1000 ? `${durationMs}ms` : `${(durationMs / 1000).toFixed(1)}s`;
+}
+
+function formatTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0K';
+  if (tokens >= 1_000_000) {
+    const m = Math.floor(tokens / 10_000) / 100;
+    return `${Number(m.toFixed(2))}M`;
+  }
+  if (tokens < 100) return '<0.1K';
+  const k = Math.floor(tokens / 100) / 10;
+  return `${Number(k.toFixed(1))}K`;
+}
+
+function UsageBreakdown({ usage }: { usage: AgentUsage }) {
+  const items: Array<{ label: string; raw: number }> = [];
+  if (usage.inputTokens !== undefined && usage.inputTokens >= 0) {
+    items.push({ label: '输入', raw: usage.inputTokens });
+  }
+  if (usage.outputTokens !== undefined && usage.outputTokens >= 0) {
+    items.push({ label: '输出', raw: usage.outputTokens });
+  }
+  if (usage.cacheReadTokens !== undefined && usage.cacheReadTokens > 0) {
+    items.push({ label: '缓存读', raw: usage.cacheReadTokens });
+  }
+  if (usage.cacheWriteTokens !== undefined && usage.cacheWriteTokens > 0) {
+    items.push({ label: '缓存写', raw: usage.cacheWriteTokens });
+  }
+  if (items.length === 0 && usage.totalTokens !== undefined && usage.totalTokens > 0) {
+    items.push({ label: '总计', raw: usage.totalTokens });
+  }
+  if (items.length === 0) return null;
+
+  const tooltip = items.map((item) => `${item.label} ${item.raw.toLocaleString('en-US')}`).join('  ');
+
+  return (
+    <div className="cag-feed-usage" title={tooltip}>
+      {items.map((item) => (
+        <span key={item.label} className="cag-usage-item">
+          <span className="cag-usage-label">{item.label}</span>
+          <span className="cag-usage-value">{formatTokenCount(item.raw)}</span>
+        </span>
+      ))}
+    </div>
+  );
 }
 
 function summarizeToolCalls(calls: readonly AgentToolCallRecord[]): string {
@@ -564,7 +609,7 @@ const AssistantFeedRow = memo(function AssistantFeedRow({
         ) : null}
       </div>
 
-      {message.usage?.totalTokens ? <div className="cag-feed-usage">{message.usage.totalTokens} tokens</div> : null}
+      {message.usage ? <UsageBreakdown usage={message.usage} /> : null}
     </article>
   );
 });

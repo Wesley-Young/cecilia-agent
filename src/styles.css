@@ -803,10 +803,31 @@
 
 .cag-feed-usage {
   grid-area: foot;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 12px;
+  row-gap: 2px;
   font-size: 11px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   margin-top: 2px;
+}
+
+.cag-usage-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.cag-usage-label {
+  color: var(--muted);
+}
+
+.cag-usage-value {
+  color: var(--foreground);
+  opacity: 0.72;
+  font-weight: 500;
 }
 
 /* Narrow view (<= 480px): inline 20px avatar in header row so body spans 100% width with zero left gutter */

@@ -669,9 +669,20 @@ export class AgentRunner {
           }
 
           case 'finish': {
+            const cacheReadTokens = part.totalUsage.inputTokenDetails?.cacheReadTokens;
+            const cacheWriteTokens = part.totalUsage.inputTokenDetails?.cacheWriteTokens;
+            const noCacheTokens = part.totalUsage.inputTokenDetails?.noCacheTokens;
+            const pureInputTokens =
+              noCacheTokens !== undefined
+                ? Math.max(0, noCacheTokens)
+                : part.totalUsage.inputTokens !== undefined
+                  ? Math.max(0, part.totalUsage.inputTokens - (cacheReadTokens ?? 0) - (cacheWriteTokens ?? 0))
+                  : undefined;
             usage = {
-              inputTokens: part.totalUsage.inputTokens,
+              inputTokens: pureInputTokens,
               outputTokens: part.totalUsage.outputTokens,
+              ...(cacheReadTokens && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+              ...(cacheWriteTokens && cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
               totalTokens: part.totalUsage.totalTokens,
             };
             break;

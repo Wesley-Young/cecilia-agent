@@ -54,6 +54,8 @@ export type AgentMessagePart =
 export interface AgentUsage {
   inputTokens?: number;
   outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   totalTokens?: number;
 }
 
