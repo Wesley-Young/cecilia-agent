@@ -1,20 +1,23 @@
 import type { MainExtensionContext } from '@acidify/cecilia-plugin-sdk/main';
 import type { Peer, ReadableMediaTarget } from '@acidify/cecilia-plugin-sdk/model';
-import { type ModelMessage, streamText } from 'ai';
+import { generateText, type LanguageModel, type ModelMessage, streamText } from 'ai';
 
-import type {
-  AgentImageAttachment,
-  AgentMessage,
-  AgentMessagePart,
-  AgentSession,
-  AgentSettings,
-  AgentStreamEvent,
-  AgentToolCallRecord,
-  AgentUsage,
-  ProviderConfig,
-  RegenerateAgentInput,
-  RunAgentInput,
-  RunAgentOutput,
+import {
+  type AgentContextSnapshot,
+  type AgentImageAttachment,
+  type AgentMessage,
+  type AgentMessagePart,
+  type AgentSession,
+  type AgentSettings,
+  type AgentStreamEvent,
+  type AgentToolCallRecord,
+  type AgentUsage,
+  CONTEXT_COMPACT_THRESHOLD,
+  type ProviderConfig,
+  type ProviderKind,
+  type RegenerateAgentInput,
+  type RunAgentInput,
+  type RunAgentOutput,
 } from '../types.ts';
 import { createLanguageModel } from './providers.ts';
 import { type AgentStore, toSessionSummary } from './store.ts';
@@ -22,9 +25,27 @@ import { createCeciliaReadOnlyTools, summarizeToolResult } from './tools.ts';
 
 import { randomUUID } from 'node:crypto';
 
-const MAX_HISTORY_MESSAGES = 28;
 const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 const DELTA_FLUSH_MS = 32;
+const ESTIMATED_TOOLS_OVERHEAD_TOKENS = 1_800;
+const KEEP_RECENT_HISTORY_MESSAGES = 4;
+const MAX_COMPACT_TRANSCRIPT_CHARS = 320_000;
+
+const CJK_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF]/g;
+const CONTEXT_OVERFLOW_RE =
+  /context.{0,24}(length|limit|window|exceed|overflow)|maximum context|too many tokens|prompt is too long|token limit/i;
+
+const COMPACT_SYSTEM_PROMPT = [
+  '你正在为桌面 QQ 客户端 Cecilia 中的 AI Agent 执行上下文压缩。',
+  '请将下方对话与工具查询记录浓缩为一份高密度、事实准确的工作摘要，供后续对话直接接续。',
+  '必须保留：',
+  '1. 用户当前的诉求与尚未解决的问题；',
+  '2. 已确认的关键事实、聊天话题要点、结论与争议；',
+  '3. 涉及的群聊/联系人名称与 QQ 号（scene/uin）、关键消息 seq（便于后续引用）；',
+  '4. 已查看过的图片结论、重要链接或文件信息；',
+  '5. 若在多步工具排查中途压缩，明确已查完什么、还差什么。',
+  '要求：使用简洁简体中文，去掉寒暄和重复原始记录，不要编造未出现的信息。',
+].join('\n');
 
 interface LiveRunRecord {
   runId: string;
@@ -86,29 +107,164 @@ function buildSystemPrompt(
   return lines.join('\n');
 }
 
-async function buildModelMessages(
-  ctx: MainExtensionContext,
-  history: readonly AgentMessage[],
-  currentUserMessage: AgentMessage,
-  abortSignal: AbortSignal,
-): Promise<ModelMessage[]> {
-  const recent = history.slice(-MAX_HISTORY_MESSAGES);
-  const messages: ModelMessage[] = [];
+function estimateTextTokens(text: string): number {
+  if (!text) return 0;
+  const cjkMatches = text.match(CJK_RE);
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  const otherCount = text.length - cjkCount;
+  return Math.ceil(cjkCount * 0.75 + otherCount * 0.28);
+}
 
-  for (const item of recent) {
-    if (item.role === 'user') {
-      if (item.text.trim()) {
-        messages.push({ role: 'user', content: item.text });
+function safeSerialize(value: unknown): string {
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value ?? {});
+  } catch {
+    return String(value);
+  }
+}
+
+function estimateModelMessagesTokens(messages: readonly ModelMessage[], system: string): number {
+  let total = estimateTextTokens(system) + ESTIMATED_TOOLS_OVERHEAD_TOKENS;
+  for (const msg of messages) {
+    total += 8;
+    if (typeof msg.content === 'string') {
+      total += estimateTextTokens(msg.content);
+      continue;
+    }
+    if (!Array.isArray(msg.content)) continue;
+    for (const part of msg.content) {
+      if (part.type === 'text' || part.type === 'reasoning') {
+        total += estimateTextTokens(part.text);
+      } else if (part.type === 'image') {
+        total += 1200;
+      } else if (part.type === 'tool-call') {
+        total += estimateTextTokens(part.toolName) + estimateTextTokens(safeSerialize(part.input));
+      } else if (part.type === 'tool-result') {
+        const output = part.output;
+        if (output && typeof output === 'object' && 'type' in output && output.type === 'content') {
+          for (const item of output.value) {
+            if (item.type === 'text') total += estimateTextTokens(item.text);
+            else total += 1200;
+          }
+        } else {
+          total += estimateTextTokens(safeSerialize(output));
+        }
       }
-    } else if (item.role === 'assistant' && item.text.trim()) {
-      messages.push({ role: 'assistant', content: item.text });
     }
   }
+  return total;
+}
 
+function clipTranscript(text: string): string {
+  if (text.length <= MAX_COMPACT_TRANSCRIPT_CHARS) return text;
+  const headLen = Math.floor(MAX_COMPACT_TRANSCRIPT_CHARS * 0.35);
+  const tailLen = MAX_COMPACT_TRANSCRIPT_CHARS - headLen;
+  return `${text.slice(0, headLen)}\n\n[... 中间内容已截断 ...]\n\n${text.slice(-tailLen)}`;
+}
+
+function formatAgentMessagesForCompaction(messages: readonly AgentMessage[], existingSummary?: string): string {
+  const sections: string[] = [];
+  if (existingSummary?.trim()) {
+    sections.push(`## 已有历史摘要\n${existingSummary.trim()}`);
+  }
+  const lines: string[] = [];
+  for (const msg of messages) {
+    if (!msg.text.trim()) continue;
+    const roleLabel = msg.role === 'user' ? '用户' : 'Agent';
+    lines.push(`[${roleLabel}] ${msg.text.trim()}`);
+  }
+  if (lines.length > 0) {
+    sections.push(`## 需要压缩的对话记录\n${lines.join('\n\n')}`);
+  }
+  return clipTranscript(sections.join('\n\n'));
+}
+
+function formatModelMessagesForCompaction(messages: readonly ModelMessage[]): string {
+  const lines: string[] = [];
+  for (const msg of messages) {
+    const roleLabel = msg.role === 'user' ? '用户' : msg.role === 'assistant' ? 'Agent' : '工具结果';
+    if (typeof msg.content === 'string') {
+      if (msg.content.trim()) lines.push(`[${roleLabel}] ${msg.content.trim()}`);
+      continue;
+    }
+    if (!Array.isArray(msg.content)) continue;
+    const chunks: string[] = [];
+    for (const part of msg.content) {
+      if (part.type === 'text' && part.text.trim()) {
+        chunks.push(part.text.trim());
+      } else if (part.type === 'image') {
+        chunks.push('[图片]');
+      } else if (part.type === 'tool-call') {
+        chunks.push(`调用工具 ${part.toolName}(${safeSerialize(part.input).slice(0, 400)})`);
+      } else if (part.type === 'tool-result') {
+        const output = part.output;
+        if (output && typeof output === 'object' && 'type' in output && output.type === 'content') {
+          const textBits = output.value
+            .map((item) => (item.type === 'text' ? item.text : '[图片]'))
+            .join(' ')
+            .slice(0, 6000);
+          chunks.push(`${part.toolName} 返回: ${textBits}`);
+        } else {
+          chunks.push(`${part.toolName} 返回: ${safeSerialize(output).slice(0, 6000)}`);
+        }
+      }
+    }
+    if (chunks.length > 0) {
+      lines.push(`[${roleLabel}] ${chunks.join('\n')}`);
+    }
+  }
+  return clipTranscript(lines.join('\n\n'));
+}
+
+async function summarizeForCompaction(options: {
+  model: LanguageModel;
+  providerKind: ProviderKind;
+  transcript: string;
+  abortSignal: AbortSignal;
+}): Promise<string> {
+  const { text } = await generateText({
+    model: options.model,
+    system: COMPACT_SYSTEM_PROMPT,
+    prompt: options.transcript,
+    providerOptions: options.providerKind === 'openai' ? { openai: { store: false } } : undefined,
+    abortSignal: options.abortSignal,
+  });
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error('压缩摘要为空');
+  }
+  return trimmed;
+}
+
+function isContextOverflowError(message: string): boolean {
+  return CONTEXT_OVERFLOW_RE.test(message);
+}
+
+function resolveEffectiveHistory(
+  priorHistory: readonly AgentMessage[],
+  session: AgentSession,
+): { summary?: string; messages: AgentMessage[] } {
+  if (session.compactedSummary?.trim() && session.compactedUpToMessageId) {
+    const idx = priorHistory.findIndex((m) => m.id === session.compactedUpToMessageId);
+    if (idx >= 0) {
+      return {
+        summary: session.compactedSummary.trim(),
+        messages: priorHistory.slice(idx + 1),
+      };
+    }
+  }
+  return { summary: undefined, messages: priorHistory.slice() };
+}
+
+async function buildCurrentUserMessage(
+  ctx: MainExtensionContext,
+  currentUserMessage: AgentMessage,
+  abortSignal: AbortSignal,
+): Promise<ModelMessage> {
   const attachments = currentUserMessage.attachments ?? [];
   if (attachments.length === 0) {
-    messages.push({ role: 'user', content: currentUserMessage.text });
-    return messages;
+    return { role: 'user', content: currentUserMessage.text };
   }
 
   const contentParts: Array<{ type: 'text'; text: string } | { type: 'image'; image: Uint8Array; mediaType: string }> =
@@ -132,7 +288,34 @@ async function buildModelMessages(
     }
   }
 
-  messages.push({ role: 'user', content: contentParts });
+  return { role: 'user', content: contentParts };
+}
+
+function composeModelMessages(
+  history: readonly AgentMessage[],
+  compactedSummary: string | undefined,
+  currentUserModelMessage: ModelMessage,
+): ModelMessage[] {
+  const messages: ModelMessage[] = [];
+
+  if (compactedSummary?.trim()) {
+    messages.push(
+      { role: 'user', content: `[历史对话摘要]\n${compactedSummary.trim()}` },
+      { role: 'assistant', content: '已了解此前对话背景，继续。' },
+    );
+  }
+
+  for (const item of history) {
+    if (item.role === 'user') {
+      if (item.text.trim()) {
+        messages.push({ role: 'user', content: item.text });
+      }
+    } else if (item.role === 'assistant' && item.text.trim()) {
+      messages.push({ role: 'assistant', content: item.text });
+    }
+  }
+
+  messages.push(currentUserModelMessage);
   return messages;
 }
 
@@ -557,6 +740,47 @@ export class AgentRunner {
     let aborted = false;
     let usage: AgentUsage | undefined;
 
+    const updateContext = (patch: Partial<AgentContextSnapshot>) => {
+      const prev = session.context;
+      const next: AgentContextSnapshot = {
+        usedTokens: patch.usedTokens ?? prev?.usedTokens ?? 0,
+        limitTokens: CONTEXT_COMPACT_THRESHOLD,
+        compacting: patch.compacting ?? false,
+        compactionCount: patch.compactionCount ?? prev?.compactionCount,
+        lastCompactedAt: patch.lastCompactedAt ?? prev?.lastCompactedAt,
+      };
+      session.context = next;
+      this.emit({
+        type: 'run:context',
+        runId,
+        sessionId: session.id,
+        context: { ...next },
+      });
+    };
+
+    const recordCompaction = (beforeTokens: number, afterTokens: number) => {
+      const compactionPart: { type: 'compaction'; id: string; beforeTokens: number; afterTokens: number } = {
+        type: 'compaction',
+        id: `${assistantMessage.id}-c-${++partSeq}`,
+        beforeTokens,
+        afterTokens,
+      };
+      parts.push(compactionPart);
+      this.emit({
+        type: 'run:compaction',
+        runId,
+        sessionId: session.id,
+        assistantMessageId: assistantMessage.id,
+        part: compactionPart,
+      });
+      updateContext({
+        usedTokens: afterTokens,
+        compacting: false,
+        compactionCount: (session.context?.compactionCount ?? 0) + 1,
+        lastCompactedAt: Date.now(),
+      });
+    };
+
     try {
       const model = createLanguageModel(this.ctx, {
         kind: provider.kind,
@@ -566,137 +790,251 @@ export class AgentRunner {
         modelId,
       });
 
-      const messages = await buildModelMessages(this.ctx, priorHistory, userMessage, controller.signal);
       const tools = createCeciliaReadOnlyTools(this.ctx, boundPeer);
       const system = buildSystemPrompt(this.ctx, settings, boundPeer, boundPeerTitle);
+      const currentUserModelMessage = await buildCurrentUserMessage(this.ctx, userMessage, controller.signal);
 
-      const result = streamText({
-        model,
-        system,
-        messages,
-        tools,
-        stopWhen: [],
-        // Use stateless mode for OpenAI Responses so multi-step tool loops inline items instead of emitting
-        // `item_reference` (unsupported by most third-party Responses API relays/gateways, and better for privacy).
-        providerOptions: provider.kind === 'openai' ? { openai: { store: false } } : undefined,
-        abortSignal: controller.signal,
-      });
+      let { summary: activeSummary, messages: effectiveHistory } = resolveEffectiveHistory(priorHistory, session);
+      let messages = composeModelMessages(effectiveHistory, activeSummary, currentUserModelMessage);
+      const initialTokens = estimateModelMessagesTokens(messages, system);
+      updateContext({ usedTokens: initialTokens, compacting: false });
 
-      for await (const part of result.fullStream) {
-        switch (part.type) {
-          case 'reasoning-delta':
-            if (part.text) {
-              const target = ensureReasoningPart();
-              target.text += part.text;
-              assistantMessage.reasoning = (assistantMessage.reasoning ?? '') + part.text;
-              batcher.push('reasoning', target.id, part.text);
+      // Cross-turn auto-compaction before starting the turn when history reaches the 258K threshold.
+      if (initialTokens >= CONTEXT_COMPACT_THRESHOLD && effectiveHistory.length > KEEP_RECENT_HISTORY_MESSAGES) {
+        const toFold = effectiveHistory.slice(0, -KEEP_RECENT_HISTORY_MESSAGES);
+        const kept = effectiveHistory.slice(-KEEP_RECENT_HISTORY_MESSAGES);
+        const foldTargetId = toFold.at(-1)?.id;
+        if (foldTargetId) {
+          updateContext({ usedTokens: initialTokens, compacting: true });
+          const transcript = formatAgentMessagesForCompaction(toFold, activeSummary);
+          const nextSummary = await summarizeForCompaction({
+            model,
+            providerKind: provider.kind,
+            transcript,
+            abortSignal: controller.signal,
+          });
+          session.compactedSummary = nextSummary;
+          session.compactedUpToMessageId = foldTargetId;
+          activeSummary = nextSummary;
+          effectiveHistory = kept;
+          messages = composeModelMessages(effectiveHistory, activeSummary, currentUserModelMessage);
+          const afterTokens = estimateModelMessagesTokens(messages, system);
+          recordCompaction(initialTokens, afterTokens);
+        }
+      }
+
+      const runStreamAttempt = async (attemptMessages: ModelMessage[]) => {
+        let lastCompactedStep = -1;
+
+        const result = streamText({
+          model,
+          system,
+          messages: attemptMessages,
+          tools,
+          stopWhen: [],
+          // Use stateless mode for OpenAI Responses so multi-step tool loops inline items instead of emitting
+          // `item_reference` (unsupported by most third-party Responses API relays/gateways, and better for privacy).
+          providerOptions: provider.kind === 'openai' ? { openai: { store: false } } : undefined,
+          abortSignal: controller.signal,
+          prepareStep: async ({ steps, stepNumber, messages: stepMessages }) => {
+            const lastStep = steps.at(-1);
+            const lastInput = lastStep?.usage?.inputTokens;
+            const lastOutput = lastStep?.usage?.outputTokens ?? 0;
+            const currentOccupancy =
+              lastInput !== undefined ? lastInput + lastOutput : estimateModelMessagesTokens(stepMessages, system);
+
+            if (
+              currentOccupancy < CONTEXT_COMPACT_THRESHOLD ||
+              stepMessages.length < 4 ||
+              stepNumber <= lastCompactedStep
+            ) {
+              return undefined;
             }
-            break;
 
-          case 'text-delta':
-            if (part.text) {
-              const target = ensureTextPart();
-              const isNewBlockAfterContent = target.text.length === 0 && assistantMessage.text.length > 0;
-              target.text += part.text;
-              assistantMessage.text += isNewBlockAfterContent ? `\n\n${part.text}` : part.text;
-              batcher.push('text', target.id, part.text);
-            }
-            break;
-
-          case 'tool-call': {
+            lastCompactedStep = stepNumber;
             batcher.flush();
-            const record: AgentToolCallRecord = {
-              toolCallId: part.toolCallId,
-              toolName: part.toolName,
-              args: part.input,
-              status: 'running',
-              startedAt: Date.now(),
-            };
-            assistantMessage.toolCalls = [...(assistantMessage.toolCalls ?? []), record];
-            parts.push({ type: 'tool-call', toolCall: record });
-            this.emit({
-              type: 'run:tool-call',
-              runId,
-              sessionId: session.id,
-              assistantMessageId: assistantMessage.id,
-              toolCall: structuredClone(record),
+            updateContext({ usedTokens: currentOccupancy, compacting: true });
+            const transcript = formatModelMessagesForCompaction(stepMessages);
+            const summary = await summarizeForCompaction({
+              model,
+              providerKind: provider.kind,
+              transcript,
+              abortSignal: controller.signal,
             });
-            break;
-          }
+            const compactedMessages: ModelMessage[] = [
+              { role: 'user', content: userMessage.text },
+              { role: 'assistant', content: `[前序工作记忆摘要]\n${summary}` },
+              {
+                role: 'user',
+                content:
+                  '以上是已压缩的前序查询结果与上下文摘要，请基于这些信息继续完成回答；如需核对细节可继续调用工具。',
+              },
+            ];
+            const afterTokens = estimateModelMessagesTokens(compactedMessages, system);
+            recordCompaction(currentOccupancy, afterTokens);
+            return { messages: compactedMessages };
+          },
+        });
 
-          case 'tool-result': {
-            batcher.flush();
-            const finishedAt = Date.now();
-            const summary = summarizeToolResult(part.toolName, part.output);
-            const target = assistantMessage.toolCalls?.find((item) => item.toolCallId === part.toolCallId);
-            if (target) {
-              target.status = 'done';
-              target.resultSummary = summary;
-              target.finishedAt = finishedAt;
+        for await (const part of result.fullStream) {
+          switch (part.type) {
+            case 'reasoning-delta':
+              if (part.text) {
+                const target = ensureReasoningPart();
+                target.text += part.text;
+                assistantMessage.reasoning = (assistantMessage.reasoning ?? '') + part.text;
+                batcher.push('reasoning', target.id, part.text);
+              }
+              break;
+
+            case 'text-delta':
+              if (part.text) {
+                const target = ensureTextPart();
+                const isNewBlockAfterContent = target.text.length === 0 && assistantMessage.text.length > 0;
+                target.text += part.text;
+                assistantMessage.text += isNewBlockAfterContent ? `\n\n${part.text}` : part.text;
+                batcher.push('text', target.id, part.text);
+              }
+              break;
+
+            case 'tool-call': {
+              batcher.flush();
+              const record: AgentToolCallRecord = {
+                toolCallId: part.toolCallId,
+                toolName: part.toolName,
+                args: part.input,
+                status: 'running',
+                startedAt: Date.now(),
+              };
+              assistantMessage.toolCalls = [...(assistantMessage.toolCalls ?? []), record];
+              parts.push({ type: 'tool-call', toolCall: record });
+              this.emit({
+                type: 'run:tool-call',
+                runId,
+                sessionId: session.id,
+                assistantMessageId: assistantMessage.id,
+                toolCall: structuredClone(record),
+              });
+              break;
             }
-            this.emit({
-              type: 'run:tool-result',
-              runId,
-              sessionId: session.id,
-              assistantMessageId: assistantMessage.id,
-              toolCallId: part.toolCallId,
-              resultSummary: summary,
-              finishedAt,
-            });
-            break;
-          }
 
-          case 'tool-error': {
-            batcher.flush();
-            const finishedAt = Date.now();
-            const errMsg = formatError(part.error);
-            const target = assistantMessage.toolCalls?.find((item) => item.toolCallId === part.toolCallId);
-            if (target) {
-              target.status = 'error';
-              target.error = errMsg;
-              target.finishedAt = finishedAt;
+            case 'tool-result': {
+              batcher.flush();
+              const finishedAt = Date.now();
+              const summary = summarizeToolResult(part.toolName, part.output);
+              const target = assistantMessage.toolCalls?.find((item) => item.toolCallId === part.toolCallId);
+              if (target) {
+                target.status = 'done';
+                target.resultSummary = summary;
+                target.finishedAt = finishedAt;
+              }
+              this.emit({
+                type: 'run:tool-result',
+                runId,
+                sessionId: session.id,
+                assistantMessageId: assistantMessage.id,
+                toolCallId: part.toolCallId,
+                resultSummary: summary,
+                finishedAt,
+              });
+              break;
             }
-            this.emit({
-              type: 'run:tool-error',
-              runId,
-              sessionId: session.id,
-              assistantMessageId: assistantMessage.id,
-              toolCallId: part.toolCallId,
-              error: errMsg,
-              finishedAt,
-            });
-            break;
-          }
 
-          case 'finish': {
-            const cacheReadTokens = part.totalUsage.inputTokenDetails?.cacheReadTokens;
-            const cacheWriteTokens = part.totalUsage.inputTokenDetails?.cacheWriteTokens;
-            const noCacheTokens = part.totalUsage.inputTokenDetails?.noCacheTokens;
-            const pureInputTokens =
-              noCacheTokens !== undefined
-                ? Math.max(0, noCacheTokens)
-                : part.totalUsage.inputTokens !== undefined
-                  ? Math.max(0, part.totalUsage.inputTokens - (cacheReadTokens ?? 0) - (cacheWriteTokens ?? 0))
-                  : undefined;
-            usage = {
-              inputTokens: pureInputTokens,
-              outputTokens: part.totalUsage.outputTokens,
-              ...(cacheReadTokens && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
-              ...(cacheWriteTokens && cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
-              totalTokens: part.totalUsage.totalTokens,
-            };
-            break;
-          }
+            case 'tool-error': {
+              batcher.flush();
+              const finishedAt = Date.now();
+              const errMsg = formatError(part.error);
+              const target = assistantMessage.toolCalls?.find((item) => item.toolCallId === part.toolCallId);
+              if (target) {
+                target.status = 'error';
+                target.error = errMsg;
+                target.finishedAt = finishedAt;
+              }
+              this.emit({
+                type: 'run:tool-error',
+                runId,
+                sessionId: session.id,
+                assistantMessageId: assistantMessage.id,
+                toolCallId: part.toolCallId,
+                error: errMsg,
+                finishedAt,
+              });
+              break;
+            }
 
-          case 'abort': {
-            aborted = true;
-            break;
-          }
+            case 'finish-step': {
+              const stepInput = part.usage.inputTokens;
+              if (stepInput !== undefined && stepInput > 0) {
+                const occupied = stepInput + (part.usage.outputTokens ?? 0);
+                updateContext({ usedTokens: occupied, compacting: false });
+              }
+              break;
+            }
 
-          case 'error': {
-            streamError = formatError(part.error);
-            break;
+            case 'finish': {
+              const cacheReadTokens = part.totalUsage.inputTokenDetails?.cacheReadTokens;
+              const cacheWriteTokens = part.totalUsage.inputTokenDetails?.cacheWriteTokens;
+              const noCacheTokens = part.totalUsage.inputTokenDetails?.noCacheTokens;
+              const pureInputTokens =
+                noCacheTokens !== undefined
+                  ? Math.max(0, noCacheTokens)
+                  : part.totalUsage.inputTokens !== undefined
+                    ? Math.max(0, part.totalUsage.inputTokens - (cacheReadTokens ?? 0) - (cacheWriteTokens ?? 0))
+                    : undefined;
+              usage = {
+                inputTokens: pureInputTokens,
+                outputTokens: part.totalUsage.outputTokens,
+                ...(cacheReadTokens && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+                ...(cacheWriteTokens && cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+                totalTokens: part.totalUsage.totalTokens,
+              };
+              break;
+            }
+
+            case 'abort': {
+              aborted = true;
+              break;
+            }
+
+            case 'error': {
+              streamError = formatError(part.error);
+              break;
+            }
           }
+        }
+      };
+
+      await runStreamAttempt(messages);
+
+      // Reactive fallback for models whose actual context window is smaller than 258K.
+      if (
+        streamError &&
+        !aborted &&
+        !controller.signal.aborted &&
+        isContextOverflowError(streamError) &&
+        effectiveHistory.length > 0 &&
+        !assistantMessage.text.trim()
+      ) {
+        const foldTargetId = effectiveHistory.at(-1)?.id;
+        if (foldTargetId) {
+          const beforeTokens = session.context?.usedTokens ?? initialTokens;
+          streamError = undefined;
+          updateContext({ usedTokens: beforeTokens, compacting: true });
+          const transcript = formatAgentMessagesForCompaction(effectiveHistory, activeSummary);
+          const nextSummary = await summarizeForCompaction({
+            model,
+            providerKind: provider.kind,
+            transcript,
+            abortSignal: controller.signal,
+          });
+          session.compactedSummary = nextSummary;
+          session.compactedUpToMessageId = foldTargetId;
+          activeSummary = nextSummary;
+          effectiveHistory = [];
+          messages = composeModelMessages([], activeSummary, currentUserModelMessage);
+          const afterTokens = estimateModelMessagesTokens(messages, system);
+          recordCompaction(beforeTokens, afterTokens);
+          await runStreamAttempt(messages);
         }
       }
     } catch (error) {
@@ -708,6 +1046,9 @@ export class AgentRunner {
       }
     } finally {
       batcher.flush();
+      if (session.context?.compacting) {
+        updateContext({ compacting: false });
+      }
       this.activeRuns.delete(runId);
       if (this.liveBySession.get(session.id)?.runId === runId) {
         this.liveBySession.delete(session.id);

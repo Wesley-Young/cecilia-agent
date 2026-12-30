@@ -111,6 +111,9 @@ export default defineMainPlugin({
       if (!session) throw new Error('会话不存在');
       session.messages = [];
       session.messageCount = 0;
+      session.compactedSummary = undefined;
+      session.compactedUpToMessageId = undefined;
+      session.context = undefined;
       session.updatedAt = Date.now();
       await store.saveSession(session);
       const summary = toSessionSummary(session);

@@ -1,5 +1,7 @@
 import type { Peer } from '@acidify/cecilia-plugin-sdk/model';
 
+export const CONTEXT_COMPACT_THRESHOLD = 258_000;
+
 export type ProviderKind = 'openai-compatible' | 'openai' | 'anthropic' | 'google';
 
 export interface ProviderConfig {
@@ -49,7 +51,21 @@ export interface AgentToolCallRecord {
 export type AgentMessagePart =
   | { type: 'reasoning'; id: string; text: string }
   | { type: 'text'; id: string; text: string }
-  | { type: 'tool-call'; toolCall: AgentToolCallRecord };
+  | { type: 'tool-call'; toolCall: AgentToolCallRecord }
+  | { type: 'compaction'; id: string; beforeTokens: number; afterTokens: number };
+
+export interface AgentContextSnapshot {
+  /** Current context occupancy in tokens (total prompt tokens including cached). */
+  usedTokens: number;
+  /** Hardcoded auto-compaction threshold (258K). */
+  limitTokens: number;
+  /** True while compaction summary is currently being generated. */
+  compacting?: boolean;
+  /** Number of compactions performed in this session. */
+  compactionCount?: number;
+  /** Timestamp of the most recent compaction. */
+  lastCompactedAt?: number;
+}
 
 export interface AgentUsage {
   inputTokens?: number;
@@ -89,6 +105,12 @@ export interface AgentSessionSummary {
 
 export interface AgentSession extends AgentSessionSummary {
   messages: AgentMessage[];
+  /** Rolling summary of earlier turns folded by auto-compaction. */
+  compactedSummary?: string;
+  /** Last message ID (inclusive) covered by `compactedSummary`. */
+  compactedUpToMessageId?: string;
+  /** Latest known context occupancy for this session. */
+  context?: AgentContextSnapshot;
   /** Present when the main process currently has an active streaming run for this session. */
   activeRunId?: string | null;
   activeAssistantMessageId?: string | null;
@@ -197,6 +219,19 @@ export type AgentStreamEvent =
       toolCallId: string;
       error: string;
       finishedAt: number;
+    }
+  | {
+      type: 'run:context';
+      runId: string;
+      sessionId: string;
+      context: AgentContextSnapshot;
+    }
+  | {
+      type: 'run:compaction';
+      runId: string;
+      sessionId: string;
+      assistantMessageId: string;
+      part: { type: 'compaction'; id: string; beforeTokens: number; afterTokens: number };
     }
   | {
       type: 'run:finish';

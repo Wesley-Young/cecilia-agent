@@ -18,18 +18,20 @@ import {
 } from 'lucide-react';
 import { type KeyboardEvent, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
-import type {
-  AgentImageAttachment,
-  AgentMessage,
-  AgentMessagePart,
-  AgentSession,
-  AgentStateSnapshot,
-  AgentStreamEvent,
-  AgentToolCallRecord,
-  AgentUsage,
-  RegenerateAgentInput,
-  RunAgentInput,
-  RunAgentOutput,
+import {
+  type AgentContextSnapshot,
+  type AgentImageAttachment,
+  type AgentMessage,
+  type AgentMessagePart,
+  type AgentSession,
+  type AgentStateSnapshot,
+  type AgentStreamEvent,
+  type AgentToolCallRecord,
+  type AgentUsage,
+  CONTEXT_COMPACT_THRESHOLD,
+  type RegenerateAgentInput,
+  type RunAgentInput,
+  type RunAgentOutput,
 } from '../types.ts';
 import { MarkdownView } from './MarkdownView.tsx';
 import { formatToolLabel, resolveSelectedModel } from './state.ts';
@@ -151,6 +153,7 @@ type WorkStepPart = Extract<AgentMessagePart, { type: 'reasoning' | 'tool-call' 
 
 type FeedRenderBlock =
   | { kind: 'text'; key: string; part: Extract<AgentMessagePart, { type: 'text' }>; isLast: boolean }
+  | { kind: 'compaction'; key: string; part: Extract<AgentMessagePart, { type: 'compaction' }> }
   | { kind: 'work'; key: string; steps: WorkStepPart[]; isLast: boolean };
 
 function partKey(part: AgentMessagePart): string {
@@ -177,6 +180,9 @@ function groupMessageParts(parts: readonly AgentMessagePart[]): FeedRenderBlock[
     if (part.type === 'text') {
       flushWork(false);
       blocks.push({ kind: 'text', key: part.id, part, isLast: i === parts.length - 1 });
+    } else if (part.type === 'compaction') {
+      flushWork(false);
+      blocks.push({ kind: 'compaction', key: part.id, part });
     } else {
       workBuf.push(part);
     }
@@ -247,6 +253,81 @@ function summarizeToolCalls(calls: readonly AgentToolCallRecord[]): string {
 function previewFirstLine(text: string): string {
   const compact = text.trim().replace(/\s+/g, ' ');
   return compact.length > 80 ? `${compact.slice(0, 80)}…` : compact;
+}
+
+function CompactionDivider({ beforeTokens, afterTokens }: { beforeTokens: number; afterTokens: number }) {
+  return (
+    <div className="cag-compaction-divider">
+      <span className="cag-compaction-line" aria-hidden="true" />
+      <span className="cag-compaction-label">
+        已压缩上下文 {formatTokenCount(beforeTokens)} → {formatTokenCount(afterTokens)}
+      </span>
+      <span className="cag-compaction-line" aria-hidden="true" />
+    </div>
+  );
+}
+
+const CONTEXT_RING_RADIUS = 5;
+const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_RING_RADIUS;
+
+function ContextMeter({ context }: { context?: AgentContextSnapshot }) {
+  const used = context?.usedTokens ?? 0;
+  const limit = context?.limitTokens || CONTEXT_COMPACT_THRESHOLD;
+  const compacting = Boolean(context?.compacting);
+  const compactionCount = context?.compactionCount ?? 0;
+
+  const ratio = limit > 0 ? Math.min(1, Math.max(0, used / limit)) : 0;
+  const percent = Math.min(100, Math.round(ratio * 100));
+  const exactPercent = limit > 0 ? ((used / limit) * 100).toFixed(1) : '0.0';
+  const dashOffset = CONTEXT_RING_CIRCUMFERENCE * (1 - ratio);
+
+  const toneClass =
+    ratio >= 0.9
+      ? 'cag-context-meter cag-context-meter-danger'
+      : ratio >= 0.75
+        ? 'cag-context-meter cag-context-meter-warn'
+        : 'cag-context-meter';
+
+  const tooltipLines = [
+    `当前上下文：${used.toLocaleString('en-US')} / ${limit.toLocaleString('en-US')} tokens（${exactPercent}%）`,
+    `达到 ${formatTokenCount(limit)} 时自动压缩`,
+  ];
+  if (compactionCount > 0) {
+    tooltipLines.push(`本会话已自动压缩 ${compactionCount} 次`);
+  }
+
+  return (
+    <div className="cag-prompt-meta">
+      <div className={toneClass} title={tooltipLines.join('\n')}>
+        {compacting ? (
+          <>
+            <Spinner size="sm" className="cag-context-spinner" />
+            <span className="cag-context-status">正在压缩上下文…</span>
+          </>
+        ) : (
+          <>
+            <svg className="cag-context-ring" width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
+              <circle className="cag-context-ring-track" cx="7" cy="7" r={CONTEXT_RING_RADIUS} />
+              <circle
+                className="cag-context-ring-fill"
+                cx="7"
+                cy="7"
+                r={CONTEXT_RING_RADIUS}
+                strokeDasharray={CONTEXT_RING_CIRCUMFERENCE}
+                strokeDashoffset={dashOffset}
+              />
+            </svg>
+            <span className="cag-context-label">上下文</span>
+            <span className="cag-context-value">
+              {formatTokenCount(used)} / {formatTokenCount(limit)}
+            </span>
+            <span className="cag-context-pct">{percent}%</span>
+            {compactionCount > 0 ? <span className="cag-context-compacted">已压缩 {compactionCount} 次</span> : null}
+          </>
+        )}
+      </div>
+    </div>
+  );
 }
 
 const ReasoningBlock = memo(function ReasoningBlock({
@@ -508,6 +589,7 @@ const AssistantFeedRow = memo(function AssistantFeedRow({
   ctx,
   message,
   streaming,
+  compacting,
   entering,
   canRegenerate,
   onRegenerate,
@@ -515,6 +597,7 @@ const AssistantFeedRow = memo(function AssistantFeedRow({
   ctx: RendererExtensionContext;
   message: AgentMessage;
   streaming: boolean;
+  compacting?: boolean;
   entering?: boolean;
   canRegenerate: boolean;
   onRegenerate: () => void;
@@ -522,7 +605,10 @@ const AssistantFeedRow = memo(function AssistantFeedRow({
   const parts = message.parts ?? [];
   const lastPart = parts.at(-1);
   const hasRunningTool = parts.some((p) => p.type === 'tool-call' && p.toolCall.status === 'running');
-  const showWaitingIndicator = streaming && !hasRunningTool && (!lastPart || lastPart.type === 'tool-call');
+  const showWaitingIndicator =
+    streaming &&
+    !hasRunningTool &&
+    (compacting || !lastPart || lastPart.type === 'tool-call' || lastPart.type === 'compaction');
   const modelName = shortModelName(message.modelLabel);
 
   const handleCopy = () => {
@@ -586,6 +672,15 @@ const AssistantFeedRow = memo(function AssistantFeedRow({
               />
             );
           }
+          if (block.kind === 'compaction') {
+            return (
+              <CompactionDivider
+                key={block.key}
+                beforeTokens={block.part.beforeTokens}
+                afterTokens={block.part.afterTokens}
+              />
+            );
+          }
           if (block.steps.length === 1) {
             const only = block.steps[0];
             if (only.type === 'reasoning') {
@@ -598,7 +693,7 @@ const AssistantFeedRow = memo(function AssistantFeedRow({
         {showWaitingIndicator ? (
           <div className="cag-msg-pending">
             <Spinner size="sm" />
-            <span>{parts.length === 0 ? '生成中' : '处理中'}</span>
+            <span>{compacting ? '压缩上下文中' : parts.length === 0 ? '生成中' : '处理中'}</span>
           </div>
         ) : null}
         {message.error ? (
@@ -898,6 +993,29 @@ export function AgentChatPane({
           });
           break;
 
+        case 'run:context':
+          onSessionChangeRef.current((prev) => {
+            if (!prev || prev.id !== sessionId) return prev;
+            return { ...prev, context: event.context };
+          });
+          break;
+
+        case 'run:compaction':
+          flushDeltas();
+          onSessionChangeRef.current((prev) => {
+            if (!prev || prev.id !== sessionId) return prev;
+            return {
+              ...prev,
+              messages: prev.messages.map((msg) => {
+                if (msg.id !== event.assistantMessageId) return msg;
+                const prevParts = msg.parts ?? [];
+                if (prevParts.some((p) => p.type === 'compaction' && p.id === event.part.id)) return msg;
+                return { ...msg, parts: [...prevParts, event.part] };
+              }),
+            };
+          });
+          break;
+
         case 'run:finish':
           flushDeltas();
           setActiveRun((prev) => (prev?.runId === event.runId ? null : prev));
@@ -1138,6 +1256,7 @@ export function AgentChatPane({
                     ctx={ctx}
                     message={msg}
                     streaming={activeRun?.assistantMessageId === msg.id}
+                    compacting={activeRun?.assistantMessageId === msg.id && Boolean(session?.context?.compacting)}
                     entering={enteringIds.has(msg.id)}
                     canRegenerate={!activeRun && msg.id === lastAssistantId}
                     onRegenerate={() => void regenerateLast()}
@@ -1224,6 +1343,7 @@ export function AgentChatPane({
             </Button>
           )}
         </div>
+        <ContextMeter context={session?.context} />
       </div>
     </div>
   );

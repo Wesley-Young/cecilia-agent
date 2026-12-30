@@ -1468,12 +1468,12 @@
 /* Discord-style flat single-row prompt bar (distinct from Cecilia's chat composer card) */
 .cag-prompt-bar {
   flex-shrink: 0;
-  padding: 8px 14px 12px;
+  padding: 8px 14px 8px;
   background: var(--background);
 }
 
 .cag-chat-pane-compact .cag-prompt-bar {
-  padding: 6px 10px 10px;
+  padding: 6px 10px 7px;
 }
 
 .cag-inline-error {
@@ -1558,6 +1558,112 @@
   padding: 0;
   border-radius: 8px;
   flex-shrink: 0;
+}
+
+/* Real-time context occupancy bar */
+.cag-prompt-meta {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  max-width: 860px;
+  min-height: 18px;
+  margin: 5px auto 0;
+  padding: 0 2px;
+}
+
+.cag-context-meter {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  column-gap: 6px;
+  row-gap: 2px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.cag-context-ring {
+  flex-shrink: 0;
+  transform: rotate(-90deg);
+}
+
+.cag-context-ring-track {
+  fill: none;
+  stroke: var(--separator);
+  stroke-width: 1.8;
+}
+
+.cag-context-ring-fill {
+  fill: none;
+  stroke: var(--accent-soft-foreground);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  transition:
+    stroke-dashoffset 240ms ease,
+    stroke 160ms ease;
+}
+
+.cag-context-label,
+.cag-context-pct,
+.cag-context-compacted,
+.cag-context-status {
+  color: var(--muted);
+}
+
+.cag-context-value {
+  color: var(--foreground);
+  opacity: 0.72;
+  font-weight: 500;
+}
+
+.cag-context-meter-warn .cag-context-ring-fill {
+  stroke: var(--warning);
+}
+
+.cag-context-meter-warn .cag-context-pct {
+  color: var(--warning);
+}
+
+.cag-context-meter-danger .cag-context-ring-fill {
+  stroke: var(--danger);
+}
+
+.cag-context-meter-danger .cag-context-pct {
+  color: var(--danger);
+}
+
+:root[data-motion="reduce"] .cag-context-ring-fill {
+  transition: none;
+}
+
+.cag-context-spinner {
+  width: 12px;
+  height: 12px;
+}
+
+/* Inline compaction divider inside assistant timeline */
+.cag-compaction-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0;
+}
+
+.cag-compaction-line {
+  flex: 1;
+  height: 1px;
+  background: var(--separator);
+}
+
+.cag-compaction-label {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* Settings Panel */
