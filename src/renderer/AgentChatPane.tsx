@@ -36,6 +36,7 @@ import {
 } from '../types.ts';
 import { MarkdownView } from './MarkdownView.tsx';
 import { formatToolLabel, resolveSelectedModel } from './state.ts';
+import { type AtCandidate, findAtTrigger, formatAtInsertion, useAtCandidates } from './useAtMentions.ts';
 import { useSmoothText } from './useSmoothText.ts';
 
 export interface AgentChatStarter {
@@ -773,11 +774,14 @@ export function AgentChatPane({
   const selfAvatarSrc = account.self?.uin ? `/avatars/friend/${account.self.uin}/100` : undefined;
 
   const [draft, setDraft] = useState('');
+  const [caretPos, setCaretPos] = useState(0);
   const [pendingAttachments, setPendingAttachments] = useState<AgentImageAttachment[]>([]);
   const [activeRun, setActiveRun] = useState<{ runId: string; assistantMessageId: string } | null>(null);
   const [manualCompacting, setManualCompacting] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
+  const [atIndex, setAtIndex] = useState(0);
+  const [atDismissedStart, setAtDismissedStart] = useState<number | null>(null);
   const [sendError, setSendError] = useState<string | undefined>();
   const [scrolledUp, setScrolledUp] = useState(false);
   const [enteringIds, setEnteringIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -849,6 +853,8 @@ export function AgentChatPane({
     setManualCompacting(false);
     setSlashDismissed(false);
     setSlashIndex(0);
+    setAtDismissedStart(null);
+    setAtIndex(0);
     atBottomRef.current = true;
     lastScrollTopRef.current = 0;
     setScrolledUp(false);
@@ -1178,6 +1184,8 @@ export function AgentChatPane({
 
   const fillPrompt = useCallback((text: string, attachments?: AgentImageAttachment[]) => {
     setDraft(text);
+    setAtDismissedStart(null);
+    setSlashDismissed(false);
     if (attachments && attachments.length > 0) {
       setPendingAttachments(attachments);
     }
@@ -1188,6 +1196,7 @@ export function AgentChatPane({
       const slotIndex = el.value.indexOf('「」');
       const caret = slotIndex >= 0 ? slotIndex + 1 : el.value.length;
       el.setSelectionRange(caret, caret);
+      setCaretPos(caret);
     });
   }, []);
 
@@ -1214,6 +1223,39 @@ export function AgentChatPane({
       ? SLASH_COMMANDS.filter((cmd) => cmd.name.startsWith(slashQuery) || cmd.name.includes(slashQuery))
       : [];
   const activeSlashIndex = slashMatches.length > 0 ? Math.min(slashIndex, slashMatches.length - 1) : 0;
+
+  const rawAtTrigger = slashMatches.length === 0 && !isBusy ? findAtTrigger(draft, caretPos) : null;
+  const atTrigger = rawAtTrigger && rawAtTrigger.start !== atDismissedStart ? rawAtTrigger : null;
+  const activePeerForAt = peer ?? session?.peer;
+  const { loading: atLoading, filter: filterAtCandidates } = useAtCandidates(
+    ctx,
+    activePeerForAt,
+    account.self,
+    Boolean(atTrigger),
+  );
+  const atMatches = atTrigger ? filterAtCandidates(atTrigger.query) : [];
+  const activeAtIndex = atMatches.length > 0 ? Math.min(atIndex, atMatches.length - 1) : 0;
+  const showAtMenu = Boolean(atTrigger) && (atLoading || atMatches.length > 0);
+
+  const insertAtCandidate = useCallback(
+    (candidate: AtCandidate) => {
+      if (!atTrigger) return;
+      const inserted = formatAtInsertion(candidate);
+      const nextDraft = `${draft.slice(0, atTrigger.start)}${inserted}${draft.slice(atTrigger.end)}`;
+      const nextCaret = atTrigger.start + inserted.length;
+      setDraft(nextDraft);
+      setCaretPos(nextCaret);
+      setAtIndex(0);
+      setAtDismissedStart(null);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      });
+    },
+    [atTrigger, draft],
+  );
 
   const executeSlashCommand = useCallback(
     async (command: SlashCommandName) => {
@@ -1299,6 +1341,7 @@ export function AgentChatPane({
       if (event.key === 'Tab') {
         event.preventDefault();
         setDraft(slashMatches[activeSlashIndex].usage);
+        setCaretPos(slashMatches[activeSlashIndex].usage.length);
         return;
       }
       if (event.key === 'Escape') {
@@ -1309,6 +1352,31 @@ export function AgentChatPane({
       if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();
         void executeSlashCommand(slashMatches[activeSlashIndex].name);
+        return;
+      }
+    }
+
+    if (showAtMenu && !event.nativeEvent.isComposing) {
+      if (event.key === 'ArrowDown' && atMatches.length > 0) {
+        event.preventDefault();
+        setAtIndex((prev) => (prev + 1) % atMatches.length);
+        return;
+      }
+      if (event.key === 'ArrowUp' && atMatches.length > 0) {
+        event.preventDefault();
+        setAtIndex((prev) => (prev - 1 + atMatches.length) % atMatches.length);
+        return;
+      }
+      if ((event.key === 'Enter' && !event.shiftKey) || event.key === 'Tab') {
+        if (atMatches.length > 0) {
+          event.preventDefault();
+          insertAtCandidate(atMatches[activeAtIndex]);
+          return;
+        }
+      }
+      if (event.key === 'Escape' && atTrigger) {
+        event.preventDefault();
+        setAtDismissedStart(atTrigger.start);
         return;
       }
     }
@@ -1478,6 +1546,38 @@ export function AgentChatPane({
                 );
               })}
             </div>
+          ) : showAtMenu ? (
+            <div className="cag-slash-menu cag-at-menu" role="listbox" aria-label="提及成员">
+              {atLoading && atMatches.length === 0 ? (
+                <div className="cag-at-loading">
+                  <Spinner size="sm" />
+                  <span>加载成员…</span>
+                </div>
+              ) : (
+                atMatches.map((item, idx) => {
+                  const active = idx === activeAtIndex;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      className={active ? 'cag-slash-item cag-slash-item-active' : 'cag-slash-item'}
+                      onMouseEnter={() => setAtIndex(idx)}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => insertAtCandidate(item)}
+                    >
+                      <span className="cag-at-person">
+                        <Avatar src={item.avatarSrc} name={item.name} size="sm" className="cag-at-avatar" />
+                        <span className="cag-at-name">{item.name}</span>
+                        {item.secondary ? <span className="cag-at-secondary">{item.secondary}</span> : null}
+                      </span>
+                      <span className="cag-at-uin">{item.uin}</span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
           ) : null}
           <div className="cag-prompt-pill">
             <textarea
@@ -1485,13 +1585,20 @@ export function AgentChatPane({
               className="cag-prompt-input"
               rows={1}
               value={draft}
-              placeholder={selectedModel ? '输入消息或 / 命令…' : '请先配置模型'}
+              placeholder={selectedModel ? '输入消息、@ 提及或 / 命令…' : '请先配置模型'}
               disabled={!selectedModel || loading}
               onChange={(event) => {
                 setDraft(event.target.value);
+                setCaretPos(event.target.selectionStart ?? event.target.value.length);
                 setSlashDismissed(false);
                 setSlashIndex(0);
+                setAtIndex(0);
+                if (atDismissedStart !== null && (event.target.selectionStart ?? 0) <= atDismissedStart) {
+                  setAtDismissedStart(null);
+                }
               }}
+              onClick={(event) => setCaretPos(event.currentTarget.selectionStart ?? draft.length)}
+              onKeyUp={(event) => setCaretPos(event.currentTarget.selectionStart ?? draft.length)}
               onKeyDown={handleKeyDown}
             />
             {activeRun ? (

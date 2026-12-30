@@ -1592,6 +1592,67 @@
   opacity: 0.85;
 }
 
+.cag-at-menu {
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.cag-at-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.cag-at-person {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cag-at-avatar {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  font-size: 10px;
+}
+
+.cag-at-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cag-at-secondary {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 110px;
+}
+
+.cag-at-uin {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.cag-slash-item-active .cag-at-secondary,
+.cag-slash-item-active .cag-at-uin {
+  color: var(--accent-soft-foreground);
+  opacity: 0.82;
+}
+
 :root[data-motion="reduce"] .cag-slash-menu {
   animation: none;
 }
