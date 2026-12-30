@@ -44,8 +44,8 @@ pnpm lint        # Biome 检查
 2. 提交并推送 `v<version>` 标签：
 
 ```sh
-git tag v0.1.0
-git push origin main v0.1.0
+git tag v1.0.0
+git push origin main v1.0.0
 ```
 
 GitHub Actions 会自动校验版本与更新源声明，运行检查与构建，并将 `agent-<version>.zip` 发布到 GitHub Release。
