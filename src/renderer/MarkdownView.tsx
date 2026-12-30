@@ -19,6 +19,19 @@ const markedParser = new Marked({
   breaks: true,
 });
 
+// Require double-tilde `~~...~~` for strikethrough so single `~` ranges and tone particles
+// (e.g. `14.5~15 万`, `76.5~86.5 秒`) are never misparsed as `<del>`.
+markedParser.use({
+  tokenizer: {
+    del(src) {
+      if (!src.startsWith('~~') || src.startsWith('~~~')) {
+        return undefined;
+      }
+      return false;
+    },
+  },
+});
+
 function decodeEntities(text: string): string {
   if (!text.includes('&')) return text;
   return text
