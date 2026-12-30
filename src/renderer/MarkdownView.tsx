@@ -125,20 +125,21 @@ function renderInlineTokens(
           const seq = Number(citationMatch[3]);
           const labelText = decodeEntities(link.text || `#${seq}`);
           return (
-            <button
+            <a
               key={key}
-              type="button"
+              href={`#cecilia-msg-${peer.scene}-${peer.uin}-${seq}`}
               className="cag-citation"
               title={`跳转到消息 #${seq}`}
-              onClick={() => {
+              onClick={(event) => {
+                event.preventDefault();
                 void ctx.workspace.jumpToMessage(peer, seq).then((ok) => {
                   if (!ok) ctx.workspace.openChat(peer);
                 });
               }}
             >
-              <span>{labelText}</span>
-              <ArrowUpRight size={12} />
-            </button>
+              {labelText}
+              <ArrowUpRight size={11} className="cag-citation-icon" aria-hidden="true" />
+            </a>
           );
         }
 

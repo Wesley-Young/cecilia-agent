@@ -1393,25 +1393,35 @@
 }
 
 .cag-citation {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 1px 7px;
+  display: inline;
+  padding: 1px 6px;
   margin: 0 2px;
-  border: none;
   border-radius: 6px;
   background: var(--accent-soft);
   color: var(--accent-soft-foreground);
   font-size: 12px;
-  line-height: 1.4;
+  line-height: inherit;
+  text-decoration: none;
   cursor: pointer;
-  vertical-align: baseline;
-  user-select: none;
-  -webkit-user-select: none;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .cag-citation:hover {
   filter: brightness(0.95);
+}
+
+.cag-citation:focus-visible {
+  outline: 2px solid var(--focus, var(--accent));
+  outline-offset: 1px;
+}
+
+.cag-citation-icon {
+  display: inline;
+  vertical-align: -0.14em;
+  margin-left: 2px;
 }
 
 .cag-code-block {
