@@ -146,24 +146,94 @@ function applyDeltaOps(
   return changed ? { ...prev, messages } : prev;
 }
 
-const ReasoningBlock = memo(function ReasoningBlock({ text, streaming }: { text: string; streaming: boolean }) {
+type WorkStepPart = Extract<AgentMessagePart, { type: 'reasoning' | 'tool-call' }>;
+
+type FeedRenderBlock =
+  | { kind: 'text'; key: string; part: Extract<AgentMessagePart, { type: 'text' }>; isLast: boolean }
+  | { kind: 'work'; key: string; steps: WorkStepPart[]; isLast: boolean };
+
+function partKey(part: AgentMessagePart): string {
+  return part.type === 'tool-call' ? part.toolCall.toolCallId : part.id;
+}
+
+function groupMessageParts(parts: readonly AgentMessagePart[]): FeedRenderBlock[] {
+  const blocks: FeedRenderBlock[] = [];
+  let workBuf: WorkStepPart[] = [];
+
+  const flushWork = (isLast: boolean) => {
+    if (workBuf.length === 0) return;
+    blocks.push({
+      kind: 'work',
+      key: `work-${partKey(workBuf[0])}`,
+      steps: workBuf,
+      isLast,
+    });
+    workBuf = [];
+  };
+
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part.type === 'text') {
+      flushWork(false);
+      blocks.push({ kind: 'text', key: part.id, part, isLast: i === parts.length - 1 });
+    } else {
+      workBuf.push(part);
+    }
+  }
+  flushWork(true);
+  return blocks;
+}
+
+function formatDurationMs(durationMs: number): string {
+  return durationMs < 1000 ? `${durationMs}ms` : `${(durationMs / 1000).toFixed(1)}s`;
+}
+
+function summarizeToolCalls(calls: readonly AgentToolCallRecord[]): string {
+  const counts = new Map<string, number>();
+  for (const call of calls) {
+    const label = formatToolLabel(call.toolName);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([label, count]) => (count > 1 ? `${label} ×${count}` : label))
+    .join('、');
+}
+
+function previewFirstLine(text: string): string {
+  const compact = text.trim().replace(/\s+/g, ' ');
+  return compact.length > 80 ? `${compact.slice(0, 80)}…` : compact;
+}
+
+const ReasoningBlock = memo(function ReasoningBlock({
+  text,
+  streaming,
+  nested = false,
+}: {
+  text: string;
+  streaming: boolean;
+  nested?: boolean;
+}) {
   const [expanded, setExpanded] = useState(false);
   const smooth = useSmoothText(text, streaming && expanded);
+  const preview = !expanded && nested ? previewFirstLine(text) : '';
   return (
-    <div className="cag-collapsible">
+    <div className={nested ? 'cag-work-nested-item' : 'cag-collapsible'}>
       <button
         type="button"
-        className="cag-collapsible-toggle"
+        className={nested ? 'cag-tool-row cag-work-nested-row' : 'cag-collapsible-toggle'}
         aria-expanded={expanded}
         onClick={() => setExpanded((v) => !v)}
       >
-        <ChevronRight size={13} className={expanded ? 'cag-chevron cag-chevron-open' : 'cag-chevron'} />
-        <Brain size={13} />
-        <span>{streaming ? '思考中' : '思考'}</span>
+        <ChevronRight size={12} className={expanded ? 'cag-chevron cag-chevron-open' : 'cag-chevron'} />
+        <Brain size={12} className="cag-text-muted cag-shrink-0" />
+        <span className={nested ? 'cag-tool-name' : undefined}>{streaming ? '思考中' : '思考'}</span>
+        {preview ? <span className="cag-tool-summary">{preview}</span> : null}
       </button>
       <div className={expanded ? 'cag-collapse cag-collapse-open' : 'cag-collapse'} aria-hidden={!expanded}>
         <div className="cag-collapse-inner">
-          <div className="cag-reasoning-body">{expanded ? smooth.text : text}</div>
+          <div className={nested ? 'cag-reasoning-body cag-reasoning-body-nested' : 'cag-reasoning-body'}>
+            {expanded ? smooth.text : text}
+          </div>
         </div>
       </div>
     </div>
@@ -183,13 +253,24 @@ const SmoothMarkdownPart = memo(function SmoothMarkdownPart({
   return <MarkdownView ctx={ctx} text={smooth.text} streaming={streaming || smooth.smoothing} />;
 });
 
-const ToolCallCard = memo(function ToolCallCard({ call }: { call: AgentToolCallRecord }) {
+const ToolCallCard = memo(function ToolCallCard({
+  call,
+  nested = false,
+}: {
+  call: AgentToolCallRecord;
+  nested?: boolean;
+}) {
   const [isOpen, setIsOpen] = useState(false);
   const durationMs = call.finishedAt && call.startedAt ? Math.max(0, call.finishedAt - call.startedAt) : undefined;
 
   return (
-    <div className="cag-tool-item">
-      <button type="button" className="cag-tool-row" aria-expanded={isOpen} onClick={() => setIsOpen((v) => !v)}>
+    <div className={nested ? 'cag-work-nested-item' : 'cag-tool-item'}>
+      <button
+        type="button"
+        className={nested ? 'cag-tool-row cag-work-nested-row' : 'cag-tool-row'}
+        aria-expanded={isOpen}
+        onClick={() => setIsOpen((v) => !v)}
+      >
         <span className="cag-tool-icon">
           {call.status === 'running' ? (
             <Spinner size="sm" />
@@ -206,11 +287,7 @@ const ToolCallCard = memo(function ToolCallCard({ call }: { call: AgentToolCallR
         ) : call.error ? (
           <span className="cag-tool-summary cag-text-danger">{call.error}</span>
         ) : null}
-        {durationMs !== undefined ? (
-          <span className="cag-tool-duration">
-            {durationMs < 1000 ? `${durationMs}ms` : `${(durationMs / 1000).toFixed(1)}s`}
-          </span>
-        ) : null}
+        {durationMs !== undefined ? <span className="cag-tool-duration">{formatDurationMs(durationMs)}</span> : null}
         <ChevronRight
           size={12}
           className={isOpen ? 'cag-chevron cag-chevron-open cag-text-muted' : 'cag-chevron cag-text-muted'}
@@ -218,7 +295,7 @@ const ToolCallCard = memo(function ToolCallCard({ call }: { call: AgentToolCallR
       </button>
       <div className={isOpen ? 'cag-collapse cag-collapse-open' : 'cag-collapse'} aria-hidden={!isOpen}>
         <div className="cag-collapse-inner">
-          <div className="cag-tool-details">
+          <div className={nested ? 'cag-tool-details cag-tool-details-nested' : 'cag-tool-details'}>
             <div className="cag-tool-detail-label">参数</div>
             <pre className="cag-tool-json">{safeJsonStringify(call.args)}</pre>
             {call.error ? (
@@ -227,6 +304,112 @@ const ToolCallCard = memo(function ToolCallCard({ call }: { call: AgentToolCallR
                 <div className="cag-tool-error-text">{call.error}</div>
               </>
             ) : null}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const WorkStepsGroup = memo(function WorkStepsGroup({
+  steps,
+  streaming,
+}: {
+  steps: readonly WorkStepPart[];
+  streaming: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  const toolCalls: AgentToolCallRecord[] = [];
+  let reasoningCount = 0;
+  for (const step of steps) {
+    if (step.type === 'tool-call') {
+      toolCalls.push(step.toolCall);
+    } else {
+      reasoningCount += 1;
+    }
+  }
+
+  const runningCalls = toolCalls.filter((c) => c.status === 'running');
+  const errorCount = toolCalls.filter((c) => c.status === 'error').length;
+  const finishedCount = toolCalls.length - runningCalls.length;
+  const lastStep = steps.at(-1);
+  const isReasoningLive = streaming && runningCalls.length === 0 && lastStep?.type === 'reasoning';
+  const isLive = runningCalls.length > 0 || isReasoningLive;
+
+  let durationMs: number | undefined;
+  if (!isLive && toolCalls.length > 0) {
+    let minStart = Number.POSITIVE_INFINITY;
+    let maxEnd = 0;
+    for (const c of toolCalls) {
+      if (c.startedAt && c.startedAt < minStart) minStart = c.startedAt;
+      const end = c.finishedAt ?? c.startedAt;
+      if (end && end > maxEnd) maxEnd = end;
+    }
+    if (Number.isFinite(minStart) && maxEnd >= minStart) {
+      durationMs = maxEnd - minStart;
+    }
+  }
+
+  let title: string;
+  let summary: string | undefined;
+
+  if (runningCalls.length > 0) {
+    const runningLabels = Array.from(new Set(runningCalls.map((c) => formatToolLabel(c.toolName))));
+    if (runningLabels.length === 1) {
+      title = runningCalls.length > 1 ? `正在${runningLabels[0]} ×${runningCalls.length}` : `正在${runningLabels[0]}`;
+    } else {
+      title = `正在调用 ${runningCalls.length} 项工具`;
+    }
+    summary = `已完成 ${finishedCount}/${toolCalls.length}`;
+  } else if (isReasoningLive) {
+    title = '思考中';
+    summary = toolCalls.length > 0 ? `已调用 ${toolCalls.length} 次工具` : undefined;
+  } else if (toolCalls.length > 0) {
+    const baseTitle = reasoningCount > 0 ? `思考并调用 ${toolCalls.length} 次工具` : `调用 ${toolCalls.length} 次工具`;
+    title = errorCount > 0 ? `${baseTitle}（${errorCount} 项失败）` : baseTitle;
+    summary = summarizeToolCalls(toolCalls);
+  } else {
+    title = '思考';
+    const lastReasoning = [...steps].reverse().find((s) => s.type === 'reasoning');
+    summary = lastReasoning && lastReasoning.type === 'reasoning' ? previewFirstLine(lastReasoning.text) : undefined;
+  }
+
+  return (
+    <div className="cag-tool-item">
+      <button type="button" className="cag-tool-row" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+        <span className="cag-tool-icon">
+          {isLive ? (
+            <Spinner size="sm" />
+          ) : errorCount > 0 ? (
+            <AlertCircle size={13} className="cag-text-danger" />
+          ) : (
+            <CheckCircle2 size={13} className="cag-text-accent" />
+          )}
+        </span>
+        {toolCalls.length > 0 ? (
+          <Wrench size={12} className="cag-text-muted cag-shrink-0" />
+        ) : (
+          <Brain size={12} className="cag-text-muted cag-shrink-0" />
+        )}
+        <span className="cag-tool-name">{title}</span>
+        {summary ? <span className="cag-tool-summary">{summary}</span> : null}
+        {durationMs !== undefined ? <span className="cag-tool-duration">{formatDurationMs(durationMs)}</span> : null}
+        <ChevronRight
+          size={12}
+          className={expanded ? 'cag-chevron cag-chevron-open cag-text-muted' : 'cag-chevron cag-text-muted'}
+        />
+      </button>
+      <div className={expanded ? 'cag-collapse cag-collapse-open' : 'cag-collapse'} aria-hidden={!expanded}>
+        <div className="cag-collapse-inner">
+          <div className="cag-work-group-list">
+            {steps.map((step, idx) => {
+              const isLastStep = idx === steps.length - 1;
+              if (step.type === 'reasoning') {
+                return <ReasoningBlock key={step.id} text={step.text} streaming={streaming && isLastStep} nested />;
+              }
+              return <ToolCallCard key={step.toolCall.toolCallId} call={step.toolCall} nested />;
+            })}
           </div>
         </div>
       </div>
@@ -347,18 +530,25 @@ const AssistantFeedRow = memo(function AssistantFeedRow({
       </div>
 
       <div className="cag-feed-body">
-        {parts.map((part, idx) => {
-          const isLast = idx === parts.length - 1;
-          switch (part.type) {
-            case 'reasoning':
-              return <ReasoningBlock key={part.id} text={part.text} streaming={streaming && isLast} />;
-            case 'tool-call':
-              return <ToolCallCard key={part.toolCall.toolCallId} call={part.toolCall} />;
-            case 'text':
-              return <SmoothMarkdownPart key={part.id} ctx={ctx} text={part.text} streaming={streaming && isLast} />;
-            default:
-              return null;
+        {groupMessageParts(parts).map((block) => {
+          if (block.kind === 'text') {
+            return (
+              <SmoothMarkdownPart
+                key={block.key}
+                ctx={ctx}
+                text={block.part.text}
+                streaming={streaming && block.isLast}
+              />
+            );
           }
+          if (block.steps.length === 1) {
+            const only = block.steps[0];
+            if (only.type === 'reasoning') {
+              return <ReasoningBlock key={only.id} text={only.text} streaming={streaming && block.isLast} />;
+            }
+            return <ToolCallCard key={only.toolCall.toolCallId} call={only.toolCall} />;
+          }
+          return <WorkStepsGroup key={block.key} steps={block.steps} streaming={streaming && block.isLast} />;
         })}
         {showWaitingIndicator ? (
           <div className="cag-msg-pending">

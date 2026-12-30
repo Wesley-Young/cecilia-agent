@@ -1102,6 +1102,7 @@
 
 .cag-tool-name {
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
 
@@ -1109,6 +1110,7 @@
   flex: 1;
   min-width: 0;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1127,6 +1129,30 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.cag-work-group-list {
+  border-top: 1px solid var(--separator);
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.cag-work-nested-item + .cag-work-nested-item {
+  border-top: 1px solid var(--separator);
+}
+
+.cag-work-nested-row {
+  padding: 5px 10px 5px 22px;
+  font-size: 11.5px;
+}
+
+.cag-tool-details-nested {
+  padding: 7px 10px 8px 22px;
+}
+
+.cag-reasoning-body-nested {
+  padding: 7px 10px 8px 22px;
+  font-size: 11.5px;
 }
 
 .cag-tool-detail-label {
