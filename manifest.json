@@ -6,7 +6,7 @@
   "description": "多供应商 AI Agent 工作台与会话 Copilot，支持跨会话检索、聊天总结与图片理解",
   "version": "1.2.0",
   "author": "Cecilia",
-  "minCeciliaVersion": "0.29.1",
+  "minCeciliaVersion": "0.29.3",
   "permissions": ["chat:read", "contacts:read", "media:read", "network", "secrets", "storage"],
   "main": "main.mjs",
   "renderer": "renderer.mjs",

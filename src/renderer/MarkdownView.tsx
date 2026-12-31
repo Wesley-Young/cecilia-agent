@@ -82,6 +82,16 @@ const CodeBlock = memo(function CodeBlock({ lang, content }: { lang: string; con
   );
 });
 
+function openCitedMessage(ctx: RendererExtensionContext, peer: Peer, seq: number, directJump: boolean): void {
+  if (!directJump) {
+    ctx.workspace.openMessagePreview(peer, seq);
+    return;
+  }
+  void ctx.workspace.jumpToMessage(peer, seq).then((ok) => {
+    if (!ok) ctx.workspace.openChat(peer);
+  });
+}
+
 function renderInlineTokens(
   ctx: RendererExtensionContext,
   tokens: readonly Token[] | undefined,
@@ -129,12 +139,10 @@ function renderInlineTokens(
               key={key}
               href={`#cecilia-msg-${peer.scene}-${peer.uin}-${seq}`}
               className="cag-citation"
-              title={`跳转到消息 #${seq}`}
+              title={`查看消息 #${seq}`}
               onClick={(event) => {
                 event.preventDefault();
-                void ctx.workspace.jumpToMessage(peer, seq).then((ok) => {
-                  if (!ok) ctx.workspace.openChat(peer);
-                });
+                openCitedMessage(ctx, peer, seq, event.metaKey || event.ctrlKey);
               }}
             >
               {labelText}
