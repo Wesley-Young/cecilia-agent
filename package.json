@@ -1,6 +1,6 @@
 {
   "name": "cecilia-agent",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "Multi-provider AI Agent plugin for Cecilia built with Vercel AI SDK and @acidify/cecilia-plugin-sdk",
   "license": "GPL-3.0-only",
