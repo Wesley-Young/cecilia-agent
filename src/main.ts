@@ -30,8 +30,11 @@ export default defineMainPlugin({
     };
 
     ctx.events.on('account:changed', () => {
+      void store.ensureIndexReady();
       void broadcastState();
     });
+
+    void store.ensureIndexReady();
 
     ctx.rpc.handle('state.get', async () => {
       return store.getStateSnapshot();

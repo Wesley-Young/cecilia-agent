@@ -22,6 +22,8 @@ import { join } from 'node:path';
 const PROVIDERS_KEY = 'providers';
 const SETTINGS_KEY = 'settings';
 const WEB_TOOLS_API_KEY_SECRET = 'deepseek_web_tools_apiKey';
+const SESSIONS_INDEX_FILENAME = 'sessions-index.json';
+const SESSIONS_INDEX_VERSION = 2;
 const MAX_SESSIONS = 100;
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
 const LOCAL_ATTACHMENT_ID_RE = /^[a-zA-Z0-9_-]+\.(png|jpg|gif|webp)$/;
@@ -112,6 +114,24 @@ interface PersistedAgentMessage extends Omit<AgentMessage, 'text'> {
 
 interface PersistedAgentSession extends Omit<AgentSession, 'messages' | 'activeRunId' | 'activeAssistantMessageId'> {
   messages: PersistedAgentMessage[];
+}
+
+interface SessionsIndexFile {
+  version: number;
+  sessions: AgentSessionSummary[];
+}
+
+function isValidSessionSummary(raw: unknown): raw is AgentSessionSummary {
+  if (!raw || typeof raw !== 'object') return false;
+  const item = raw as Record<string, unknown>;
+  return (
+    typeof item.id === 'string' &&
+    typeof item.title === 'string' &&
+    (item.scope === 'global' || item.scope === 'chat') &&
+    typeof item.messageCount === 'number' &&
+    typeof item.createdAt === 'number' &&
+    typeof item.updatedAt === 'number'
+  );
 }
 
 export function sessionHasRedundantMessageFields(raw: unknown): boolean {
@@ -207,9 +227,24 @@ export function toSessionSummary(session: AgentSession): AgentSessionSummary {
 
 export class AgentStore {
   private readonly ctx: MainExtensionContext;
+  private readonly indexCache = new Map<string, AgentSessionSummary[]>();
+  private readonly indexLoadInFlight = new Map<string, Promise<AgentSessionSummary[]>>();
+  private indexWriteChain: Promise<void> = Promise.resolve();
 
   constructor(ctx: MainExtensionContext) {
     this.ctx = ctx;
+  }
+
+  /**
+   * Ensures the active profile's session index is loaded (and runs the one-time legacy redundant-field migration when
+   * rebuilding from disk). Safe to call opportunistically on plugin activation or account switch.
+   */
+  async ensureIndexReady(): Promise<void> {
+    const profileDir = this.ctx.storage.getProfileDir();
+    if (!profileDir) return;
+    await this.loadIndex(profileDir).catch((error) => {
+      this.ctx.logger.warn('Failed to initialize agent sessions index', error);
+    });
   }
 
   async getProviders(): Promise<ProviderConfig[]> {
@@ -447,11 +482,134 @@ export class AgentStore {
     return join(dir, `${safeId}.json`);
   }
 
+  private indexFilePath(profileDir: string): string {
+    return join(profileDir, SESSIONS_INDEX_FILENAME);
+  }
+
+  private async writeJsonAtomic(targetPath: string, payload: unknown): Promise<void> {
+    const temp = `${targetPath}.${randomUUID().slice(0, 6)}.tmp`;
+    await writeFile(temp, JSON.stringify(payload), 'utf8');
+    await rename(temp, targetPath);
+  }
+
+  private enqueueIndexWrite(profileDir: string, sessions: readonly AgentSessionSummary[]): Promise<void> {
+    const snapshot = sessions.map((item) => ({ ...item }));
+    this.indexCache.set(profileDir, snapshot);
+    const task = async () => {
+      await mkdir(profileDir, { recursive: true });
+      const payload: SessionsIndexFile = {
+        version: SESSIONS_INDEX_VERSION,
+        sessions: snapshot,
+      };
+      await this.writeJsonAtomic(this.indexFilePath(profileDir), payload);
+    };
+    const next = this.indexWriteChain.then(task, task);
+    this.indexWriteChain = next.catch(() => undefined);
+    return next;
+  }
+
+  /**
+   * Migration (v1.2.0, 2026-12-31): introduces `sessions-index.json` (version 2) to eliminate O(N) full session JSON
+   * scans on every listing/Copilot open, and rewrites legacy session files that duplicated assistant `parts` into
+   * top-level `text`/`reasoning`/`toolCalls` fields so disk usage drops by ~50%.
+   */
+  private async rebuildIndexAndMigrateLegacySessions(profileDir: string): Promise<AgentSessionSummary[]> {
+    const sessionsDir = join(profileDir, 'sessions');
+    const summaries: AgentSessionSummary[] = [];
+    let migratedFiles = 0;
+
+    try {
+      const files = await readdir(sessionsDir);
+      for (const file of files) {
+        if (!file.endsWith('.json')) continue;
+        const filePath = join(sessionsDir, file);
+        try {
+          const raw = await readFile(filePath, 'utf8');
+          const parsed = JSON.parse(raw) as PersistedAgentSession;
+          if (!parsed || typeof parsed.id !== 'string' || !Array.isArray(parsed.messages)) continue;
+          const hydrated = hydrateSessionFromDisk(parsed);
+          if (sessionHasRedundantMessageFields(parsed)) {
+            await this.writeJsonAtomic(filePath, serializeSessionForDisk(hydrated));
+            migratedFiles += 1;
+          }
+          summaries.push(toSessionSummary(hydrated));
+        } catch {
+          // Skip corrupted session files.
+        }
+      }
+    } catch {
+      // Sessions directory does not exist yet for a brand-new profile.
+    }
+
+    summaries.sort((a, b) => b.updatedAt - a.updatedAt);
+    await this.enqueueIndexWrite(profileDir, summaries);
+    if (migratedFiles > 0) {
+      this.ctx.logger.info(`Migrated ${migratedFiles} legacy agent session file(s) to deduplicated parts format`);
+    }
+    return summaries;
+  }
+
+  private async loadIndex(profileDir: string): Promise<AgentSessionSummary[]> {
+    const cached = this.indexCache.get(profileDir);
+    if (cached) return cached;
+
+    const inFlight = this.indexLoadInFlight.get(profileDir);
+    if (inFlight) return inFlight;
+
+    const loader = (async () => {
+      try {
+        const raw = await readFile(this.indexFilePath(profileDir), 'utf8');
+        const parsed = JSON.parse(raw) as Partial<SessionsIndexFile>;
+        if (parsed && parsed.version === SESSIONS_INDEX_VERSION && Array.isArray(parsed.sessions)) {
+          const valid = parsed.sessions.filter(isValidSessionSummary).sort((a, b) => b.updatedAt - a.updatedAt);
+          this.indexCache.set(profileDir, valid);
+          return valid;
+        }
+      } catch {
+        // Missing, unreadable, or legacy index — rebuild from disk and migrate legacy sessions.
+      }
+      return await this.rebuildIndexAndMigrateLegacySessions(profileDir);
+    })();
+
+    this.indexLoadInFlight.set(profileDir, loader);
+    try {
+      return await loader;
+    } finally {
+      if (this.indexLoadInFlight.get(profileDir) === loader) {
+        this.indexLoadInFlight.delete(profileDir);
+      }
+    }
+  }
+
+  private async upsertIndexEntry(profileDir: string, summary: AgentSessionSummary): Promise<void> {
+    await this.loadIndex(profileDir);
+    const current = this.indexCache.get(profileDir) ?? [];
+    const next = [summary, ...current.filter((item) => item.id !== summary.id)].sort(
+      (a, b) => b.updatedAt - a.updatedAt,
+    );
+    await this.enqueueIndexWrite(profileDir, next);
+  }
+
+  private async removeIndexEntries(profileDir: string, sessionIds: ReadonlySet<string>): Promise<void> {
+    if (sessionIds.size === 0) return;
+    await this.loadIndex(profileDir);
+    const current = this.indexCache.get(profileDir) ?? [];
+    const next = current.filter((item) => !sessionIds.has(item.id));
+    if (next.length !== current.length) {
+      await this.enqueueIndexWrite(profileDir, next);
+    }
+  }
+
+  private async removeIndexEntry(profileDir: string, sessionId: string): Promise<void> {
+    await this.removeIndexEntries(profileDir, new Set([sessionId]));
+  }
+
   async listSessions(scope?: 'global' | 'chat'): Promise<AgentSessionSummary[]> {
-    const sessions = await this.readAllSessions();
+    const profileDir = this.ctx.storage.getProfileDir();
+    if (!profileDir) return [];
+    const sessions = await this.loadIndex(profileDir);
     const filtered = scope ? sessions.filter((item) => item.scope === scope) : sessions;
-    filtered.sort((a, b) => b.updatedAt - a.updatedAt);
-    return filtered.map(toSessionSummary);
+    return filtered.map((item) => ({ ...item }));
   }
 
   async getSession(sessionId: string): Promise<AgentSession | null> {
@@ -470,23 +628,23 @@ export class AgentStore {
   }
 
   async saveSession(session: AgentSession): Promise<void> {
-    const dir = join(this.requireProfileDir(), 'sessions');
+    const profileDir = this.requireProfileDir();
+    const dir = join(profileDir, 'sessions');
     await mkdir(dir, { recursive: true });
-    const target = this.sessionFilePath(dir, session.id);
-    const temp = `${target}.${randomUUID().slice(0, 6)}.tmp`;
-    await writeFile(temp, JSON.stringify(serializeSessionForDisk(session)), 'utf8');
-    await rename(temp, target);
+    await this.writeJsonAtomic(this.sessionFilePath(dir, session.id), serializeSessionForDisk(session));
+    await this.upsertIndexEntry(profileDir, toSessionSummary(session));
   }
 
   async deleteSession(sessionId: string): Promise<void> {
     await this.clearSessionAttachments(sessionId);
-    const dir = this.getSessionsDir();
-    if (!dir) return;
+    const profileDir = this.ctx.storage.getProfileDir();
+    if (!profileDir) return;
     try {
-      await unlink(this.sessionFilePath(dir, sessionId));
+      await unlink(this.sessionFilePath(join(profileDir, 'sessions'), sessionId));
     } catch {
       // Ignore missing session files.
     }
+    await this.removeIndexEntry(profileDir, sessionId);
   }
 
   async createSession(input: {
@@ -515,37 +673,40 @@ export class AgentStore {
   }
 
   async listChatSessionsForPeer(peer: Peer): Promise<AgentSessionSummary[]> {
-    const sessions = await this.readAllSessions();
-    const matched = sessions.filter(
-      (item) => item.scope === 'chat' && item.peer && samePeer(item.peer, peer) && item.messages.length > 0,
-    );
-    matched.sort((a, b) => b.updatedAt - a.updatedAt);
-    return matched.map(toSessionSummary);
+    const profileDir = this.ctx.storage.getProfileDir();
+    if (!profileDir) return [];
+    const sessions = await this.loadIndex(profileDir);
+    return sessions
+      .filter((item) => item.scope === 'chat' && item.peer && samePeer(item.peer, peer) && item.messageCount > 0)
+      .map((item) => ({ ...item }));
   }
 
   async getOrCreateChatSession(peer: Peer, peerTitle?: string, options?: { fresh?: boolean }): Promise<AgentSession> {
-    const sessions = await this.readAllSessions();
-    const matched = sessions
-      .filter((item) => item.scope === 'chat' && item.peer && samePeer(item.peer, peer))
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const profileDir = this.requireProfileDir();
+    const indexed = await this.loadIndex(profileDir);
+    const matched = indexed.filter((item) => item.scope === 'chat' && item.peer && samePeer(item.peer, peer));
 
     if (options?.fresh) {
-      const existingEmpty = matched.find((item) => item.messages.length === 0);
-      if (existingEmpty) {
-        let changed = false;
-        if (peerTitle && existingEmpty.peerTitle !== peerTitle) {
-          existingEmpty.peerTitle = peerTitle;
-          changed = true;
+      const emptySummary = matched.find((item) => item.messageCount === 0);
+      if (emptySummary) {
+        const existingEmpty = await this.getSession(emptySummary.id);
+        if (existingEmpty) {
+          let changed = false;
+          if (peerTitle && existingEmpty.peerTitle !== peerTitle) {
+            existingEmpty.peerTitle = peerTitle;
+            changed = true;
+          }
+          if (existingEmpty.title !== '新对话') {
+            existingEmpty.title = '新对话';
+            changed = true;
+          }
+          if (changed) {
+            existingEmpty.updatedAt = Date.now();
+            await this.saveSession(existingEmpty);
+          }
+          return existingEmpty;
         }
-        if (existingEmpty.title !== '新对话') {
-          existingEmpty.title = '新对话';
-          changed = true;
-        }
-        existingEmpty.updatedAt = Date.now();
-        if (changed) {
-          await this.saveSession(existingEmpty);
-        }
-        return existingEmpty;
+        await this.removeIndexEntry(profileDir, emptySummary.id);
       }
       return this.createSession({
         scope: 'chat',
@@ -555,13 +716,17 @@ export class AgentStore {
       });
     }
 
-    const latest = matched[0];
-    if (latest) {
-      if (peerTitle && latest.peerTitle !== peerTitle) {
-        latest.peerTitle = peerTitle;
-        await this.saveSession(latest);
+    const latestSummary = matched[0];
+    if (latestSummary) {
+      const latest = await this.getSession(latestSummary.id);
+      if (latest) {
+        if (peerTitle && latest.peerTitle !== peerTitle) {
+          latest.peerTitle = peerTitle;
+          await this.saveSession(latest);
+        }
+        return latest;
       }
-      return latest;
+      await this.removeIndexEntry(profileDir, latestSummary.id);
     }
 
     return this.createSession({
@@ -572,35 +737,20 @@ export class AgentStore {
     });
   }
 
-  private async readAllSessions(): Promise<AgentSession[]> {
-    const dir = this.getSessionsDir();
-    if (!dir) return [];
-    try {
-      const files = await readdir(dir);
-      const sessions: AgentSession[] = [];
-      for (const file of files) {
-        if (!file.endsWith('.json')) continue;
-        try {
-          const raw = await readFile(join(dir, file), 'utf8');
-          const parsed = JSON.parse(raw) as PersistedAgentSession;
-          if (parsed && typeof parsed.id === 'string' && Array.isArray(parsed.messages)) {
-            sessions.push(hydrateSessionFromDisk(parsed));
-          }
-        } catch {
-          // Skip corrupted session files.
-        }
-      }
-      return sessions;
-    } catch {
-      return [];
-    }
-  }
-
   private async pruneOldSessions(): Promise<void> {
-    const sessions = await this.readAllSessions();
+    const profileDir = this.ctx.storage.getProfileDir();
+    if (!profileDir) return;
+    const sessions = await this.loadIndex(profileDir);
     if (sessions.length <= MAX_SESSIONS) return;
-    sessions.sort((a, b) => b.updatedAt - a.updatedAt);
     const stale = sessions.slice(MAX_SESSIONS);
-    await Promise.all(stale.map((item) => this.deleteSession(item.id)));
+    const staleIds = new Set(stale.map((item) => item.id));
+    const sessionsDir = join(profileDir, 'sessions');
+    await Promise.all(
+      stale.map(async (item) => {
+        await this.clearSessionAttachments(item.id);
+        await unlink(this.sessionFilePath(sessionsDir, item.id)).catch(() => undefined);
+      }),
+    );
+    await this.removeIndexEntries(profileDir, staleIds);
   }
 }
