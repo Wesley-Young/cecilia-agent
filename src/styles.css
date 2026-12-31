@@ -388,11 +388,6 @@
   cursor: pointer;
 }
 
-.cag-session-icon {
-  flex-shrink: 0;
-  opacity: 0.7;
-}
-
 .cag-session-spinner {
   width: 14px;
   height: 14px;

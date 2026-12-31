@@ -18,7 +18,6 @@ import {
   ChevronRight,
   Copy,
   Download,
-  MessageSquare,
   MessagesSquare,
   PanelRightOpen,
   Pencil,
@@ -165,13 +164,7 @@ function SessionRow({
       onContextMenu={onContextMenu}
     >
       <button type="button" className="cag-session-select" onClick={onSelect}>
-        {running ? (
-          <Spinner size="sm" className="cag-session-spinner" />
-        ) : item.scope === 'chat' ? (
-          <MessagesSquare size={14} className="cag-session-icon" />
-        ) : (
-          <MessageSquare size={14} className="cag-session-icon" />
-        )}
+        {running ? <Spinner size="sm" className="cag-session-spinner" /> : null}
         <span className="cag-session-name" title={item.title}>
           {item.title}
         </span>
