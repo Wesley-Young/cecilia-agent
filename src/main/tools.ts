@@ -17,12 +17,15 @@ import {
 import { tool } from 'ai';
 import { z } from 'zod';
 
+import { buildConversationStatsReport } from './stats.ts';
+
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_CHAT_FILE_MAX_CHARS = 16_000;
 const MAX_CHAT_FILE_MAX_CHARS = 32_000;
 const MAX_MESSAGES_PER_FETCH = 120;
 const MAX_RANGE_MESSAGES_PER_FETCH = 150;
+const MAX_STATS_SAMPLE_MESSAGES = 500;
 const MAX_FORWARD_MESSAGES_PER_FETCH = 100;
 const DEEPSEEK_WEB_SEARCH_URL = 'https://api.deepseek.com/v1/tools/search';
 const DEEPSEEK_WEB_FETCH_URL = 'https://api.deepseek.com/v1/tools/fetch';
@@ -1896,6 +1899,168 @@ export function createCeciliaReadOnlyTools(
       toModelOutput: ({ output }) => ({ type: 'text', value: output.formatted }),
     }),
 
+    analyze_conversation_stats: tool({
+      description:
+        '在本地快速聚合统计指定会话的活跃情况（发言人排行、活跃时段、内容类型分布、被回复最多的热点消息、表情表态最多的消息、分享的链接与文件清单）。适合做今日/近期群聊日报、吃瓜榜与盘点，极大节省 Token，发现热点 seq 后可再用 get_messages_around 展开细节。',
+      inputSchema: z.object({
+        scene: sceneSchema.optional().describe('会话类型：friend / group / dataline；省略默认当前会话'),
+        uin: z.number().int().optional().describe('好友 QQ 号或群号；省略默认当前会话'),
+        startTime: z
+          .union([z.number(), z.string()])
+          .optional()
+          .describe('可选起始时间，如 "2026-12-30" 或 "2026-12-30 09:00"；不传则按最近 sampleLimit 条统计'),
+        endTime: z.union([z.number(), z.string()]).optional().describe('可选结束时间，默认到当前时间'),
+        sampleLimit: z
+          .number()
+          .int()
+          .min(20)
+          .max(MAX_STATS_SAMPLE_MESSAGES)
+          .optional()
+          .describe(`最多纳入统计的消息条数，默认 200，最多 ${MAX_STATS_SAMPLE_MESSAGES}`),
+        topSpeakers: z.number().int().min(3).max(25).optional().describe('活跃发言榜返回人数，默认 10'),
+        topHot: z.number().int().min(3).max(20).optional().describe('热点回复/表态榜返回条数，默认 8'),
+      }),
+      execute: async (
+        { scene, uin, startTime, endTime, sampleLimit = 200, topSpeakers = 10, topHot = 8 },
+        { abortSignal },
+      ) => {
+        const target: Peer | undefined = scene && typeof uin === 'number' ? { scene, uin } : activePeer;
+        if (!target) {
+          throw new Error('缺少会话标识（scene 与 uin），请先通过 list_conversations 查找到目标会话。');
+        }
+
+        const hasRange = startTime !== undefined || endTime !== undefined;
+        const startSec = startTime !== undefined ? parseFlexibleTimeSeconds(startTime, 'start') : 0;
+        const endSec =
+          endTime !== undefined ? parseFlexibleTimeSeconds(endTime, 'end') : Math.floor(Date.now() / 1000) + 60;
+        if (hasRange && endSec <= startSec) {
+          throw new Error('结束时间必须晚于起始时间。');
+        }
+
+        let messages: ChatMessage[] = [];
+        let truncated = false;
+
+        // Prefer `getMessages` for recent windows so reaction counts and recalled statuses stay intact.
+        const useRecentHistoryFastPath = !hasRange || endSec >= Math.floor(Date.now() / 1000) - 3600;
+        let resolvedViaHistory = false;
+
+        if (useRecentHistoryFastPath) {
+          const collected: ChatMessage[] = [];
+          let cursor: number | null = null;
+          let hasMore = true;
+          let pages = 0;
+          let reachedStartBound = !hasRange;
+
+          while (collected.length < sampleLimit && hasMore && pages < 15) {
+            const page = await ctx.chat.getMessages(target, { cursor, signal: abortSignal });
+            pages += 1;
+            if (page.messages.length === 0) {
+              hasMore = false;
+              break;
+            }
+            if (hasRange) {
+              const filtered = page.messages.filter((m) => m.time >= startSec && m.time < endSec);
+              collected.unshift(...filtered);
+              const oldestInPage = page.messages[0]?.time ?? 0;
+              if (oldestInPage > 0 && oldestInPage < startSec) {
+                reachedStartBound = true;
+                break;
+              }
+            } else {
+              collected.unshift(...page.messages);
+            }
+            hasMore = page.hasMore;
+            cursor = page.nextCursor;
+            if (!cursor) break;
+          }
+
+          if (!hasRange || reachedStartBound || !hasMore || collected.length >= sampleLimit) {
+            resolvedViaHistory = true;
+            if (collected.length > sampleLimit) {
+              messages = collected.slice(-sampleLimit);
+              truncated = true;
+            } else {
+              messages = collected;
+              truncated = !hasRange && hasMore && collected.length >= sampleLimit;
+            }
+          }
+        }
+
+        if (!resolvedViaHistory) {
+          const collectedDesc: MessageSearchHit[] = [];
+          let searchCursor: { time: number; id: number } | null = null;
+          let pages = 0;
+          let hasMoreSearch = false;
+
+          while (collectedDesc.length < sampleLimit && pages < 10) {
+            const remaining = sampleLimit - collectedDesc.length;
+            const page = await ctx.chat.searchMessages({
+              peer: target,
+              query: '',
+              type: 'all',
+              startTime: startSec,
+              endTime: endSec,
+              cursor: searchCursor,
+              limit: Math.min(50, remaining),
+              signal: abortSignal,
+            });
+            pages += 1;
+            collectedDesc.push(...page.items);
+            hasMoreSearch = Boolean(page.nextCursor);
+            if (!page.nextCursor || page.items.length === 0) break;
+            searchCursor = page.nextCursor;
+          }
+
+          messages = collectedDesc.reverse().map(searchHitToChatMessage);
+          truncated = hasMoreSearch;
+        }
+
+        const conv = await ctx.chat.getConversation(target, abortSignal);
+        const conversationName = sanitizeInlineName(conv?.name, String(target.uin));
+        const speakers = speakerRegistry.resolveForBatch(messages);
+        const rangeLabel = hasRange
+          ? `${startSec > 0 ? formatTimestamp(startSec) : '最早'} ~ ${formatTimestamp(Math.max(startSec, endSec - 1))}`
+          : undefined;
+
+        const report = buildConversationStatsReport({
+          conversationName,
+          peer: target,
+          messages,
+          truncated,
+          rangeLabel,
+          speakerLabels: speakers.labels,
+          speakerHeaderLine: speakers.headerLine,
+          topSpeakersLimit: topSpeakers,
+          topHotLimit: topHot,
+          formatTimestamp,
+          formatFileSize,
+          formatReactions: formatReactionsForModel,
+          formatPreview: (msg) =>
+            formatSegmentsForModel(msg.segments, {
+              inReplyPreview: true,
+              speakerLabels: speakers.labels,
+            })
+              .replace(/\s+/g, ' ')
+              .slice(0, 90) || '(非文本消息)',
+          registerFileRef: (msg, seg, order) => {
+            const built = buildResourceRef(msg.peer, 'file', msg.seq, order, activePeer, msg.id);
+            const record: ChatFileRef = { peer: msg.peer, outgoing: msg.outgoing, segment: seg };
+            fileRefs.set(built.displayRef, record);
+            fileRefs.set(built.fullRef, record);
+            return built.displayRef;
+          },
+        });
+
+        return {
+          conversationName,
+          totalMessages: report.totalMessages,
+          activeSpeakers: report.activeSpeakers,
+          formatted: report.formatted,
+        };
+      },
+      toModelOutput: ({ output }) => ({ type: 'text', value: output.formatted }),
+    }),
+
     search_messages: tool({
       description: '全文搜索本地聊天记录，可跨全部会话或限定单个会话，支持按消息类型、发送者 QQ 号和时间范围筛选。',
       inputSchema: z.object({
@@ -2388,6 +2553,8 @@ export function summarizeToolResult(toolName: string, output: unknown): string {
     }
     case 'get_messages_in_range':
       return `读取 ${String(obj.conversationName ?? '')} 区间内 ${String(obj.count ?? 0)} 条消息`;
+    case 'analyze_conversation_stats':
+      return `统计 ${String(obj.conversationName ?? '')} 的 ${String(obj.totalMessages ?? 0)} 条消息（${String(obj.activeSpeakers ?? 0)} 人）`;
     case 'search_messages':
       return `命中 ${String(obj.count ?? 0)} 条消息`;
     case 'list_friends':
