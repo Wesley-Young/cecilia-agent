@@ -348,7 +348,7 @@ function CompactionDivider({ beforeTokens, afterTokens }: { beforeTokens: number
 const CONTEXT_RING_RADIUS = 5;
 const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_RING_RADIUS;
 
-function ContextMeter({ context }: { context?: AgentContextSnapshot }) {
+function ContextMeter({ context, compact }: { context?: AgentContextSnapshot; compact?: boolean }) {
   const used = context?.usedTokens ?? 0;
   const limit = context?.limitTokens || CONTEXT_COMPACT_THRESHOLD;
   const compacting = Boolean(context?.compacting);
@@ -375,35 +375,34 @@ function ContextMeter({ context }: { context?: AgentContextSnapshot }) {
   }
 
   return (
-    <div className="cag-prompt-meta">
-      <div className={toneClass} title={tooltipLines.join('\n')}>
-        {compacting ? (
-          <>
-            <Spinner size="sm" className="cag-context-spinner" />
-            <span className="cag-context-status">正在压缩上下文…</span>
-          </>
-        ) : (
-          <>
-            <svg className="cag-context-ring" width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
-              <circle className="cag-context-ring-track" cx="7" cy="7" r={CONTEXT_RING_RADIUS} />
-              <circle
-                className="cag-context-ring-fill"
-                cx="7"
-                cy="7"
-                r={CONTEXT_RING_RADIUS}
-                strokeDasharray={CONTEXT_RING_CIRCUMFERENCE}
-                strokeDashoffset={dashOffset}
-              />
-            </svg>
-            <span className="cag-context-label">上下文</span>
-            <span className="cag-context-value">
-              {formatTokenCount(used)} / {formatTokenCount(limit)}
-            </span>
-            <span className="cag-context-pct">{percent}%</span>
-            {compactionCount > 0 ? <span className="cag-context-compacted">已压缩 {compactionCount} 次</span> : null}
-          </>
-        )}
-      </div>
+    <div className={toneClass} title={tooltipLines.join('\n')}>
+      {compacting ? (
+        <>
+          <Spinner size="sm" className="cag-context-spinner" />
+          <span className="cag-context-status">压缩中…</span>
+        </>
+      ) : (
+        <>
+          <svg className="cag-context-ring" width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
+            <circle className="cag-context-ring-track" cx="7" cy="7" r={CONTEXT_RING_RADIUS} />
+            <circle
+              className="cag-context-ring-fill"
+              cx="7"
+              cy="7"
+              r={CONTEXT_RING_RADIUS}
+              strokeDasharray={CONTEXT_RING_CIRCUMFERENCE}
+              strokeDashoffset={dashOffset}
+            />
+          </svg>
+          <span className="cag-context-value">
+            {formatTokenCount(used)} / {formatTokenCount(limit)}
+          </span>
+          <span className="cag-context-pct">{percent}%</span>
+          {!compact && compactionCount > 0 ? (
+            <span className="cag-context-compacted">已压缩 {compactionCount} 次</span>
+          ) : null}
+        </>
+      )}
     </div>
   );
 }
@@ -1312,13 +1311,13 @@ export function AgentChatPane({
     }
   }, [ctx, session, activeRun, selectedModel, peer, peerTitle]);
 
-  // Auto-resize single-row Discord-style textarea between 1 and 5 lines (28px matches the 28px send button).
+  // Auto-resize textarea between 1 and 6 lines inside the two-tier prompt box.
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     void draft;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(120, Math.max(28, el.scrollHeight))}px`;
+    el.style.height = `${Math.min(140, Math.max(22, el.scrollHeight))}px`;
   }, [draft]);
 
   const fillPrompt = useCallback(
@@ -1780,68 +1779,6 @@ export function AgentChatPane({
 
       <div className="cag-prompt-bar">
         {sendError ? <div className="cag-inline-error">{sendError}</div> : null}
-        {pendingAttachments.length > 0 || pendingSelectedMessages ? (
-          <div className="cag-pending-attachments">
-            {pendingSelectedMessages ? (
-              <span className="cag-attachment-tag">
-                <MessagesSquare size={12} />
-                <span>已选 {pendingSelectedMessages.messageIds.length} 条消息</span>
-                <button
-                  type="button"
-                  className="cag-attachment-remove"
-                  aria-label="移除选中消息"
-                  onClick={() => setPendingSelectedMessages(null)}
-                >
-                  <X size={11} />
-                </button>
-              </span>
-            ) : null}
-            {pendingAttachments.map((att, idx) => {
-              const attKey = attachmentIdentityKey(att, idx);
-              const previewSrc = att.kind === 'inline' ? att.dataUrl : att.kind === 'url' ? att.url : undefined;
-              return (
-                <span key={attKey} className="cag-attachment-tag">
-                  {previewSrc ? (
-                    <button
-                      type="button"
-                      className="cag-attachment-thumb-btn"
-                      aria-label={`预览 ${att.label || '图片'}`}
-                      onClick={() => ctx.media.openImage({ url: previewSrc, summary: att.label })}
-                    >
-                      <img src={previewSrc} alt={att.label || '附带图片'} className="cag-attachment-thumb" />
-                    </button>
-                  ) : (
-                    <ImageIcon size={12} />
-                  )}
-                  <span className="cag-attachment-label">{att.label || '附带图片'}</span>
-                  <button
-                    type="button"
-                    className="cag-attachment-remove"
-                    aria-label="移除图片"
-                    onClick={() => setPendingAttachments((prev) => prev.filter((_, itemIdx) => itemIdx !== idx))}
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
-              );
-            })}
-            {onMoveToNewSession && messages.length > 0 && !isBusy ? (
-              <button
-                type="button"
-                className="cag-attachment-new-session"
-                onClick={() =>
-                  onMoveToNewSession({
-                    prompt: draft,
-                    attachments: [...pendingAttachments],
-                    selectedMessages: pendingSelectedMessages,
-                  })
-                }
-              >
-                在新对话中问
-              </button>
-            ) : null}
-          </div>
-        ) : null}
         <div className="cag-prompt-wrap">
           {slashMatches.length > 0 ? (
             <div className="cag-slash-menu" role="listbox" aria-label="斜杠命令">
@@ -1904,25 +1841,69 @@ export function AgentChatPane({
               )}
             </div>
           ) : null}
-          <div className="cag-prompt-pill">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/png,image/jpeg,image/gif,image/webp"
-              multiple
-              hidden
-              onChange={handleFileInputChange}
-            />
-            <button
-              type="button"
-              className="cag-prompt-icon-btn"
-              aria-label="添加图片"
-              title="添加图片（也支持粘贴或拖入）"
-              disabled={!selectedModel || loading || isBusy}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <ImagePlus size={15} />
-            </button>
+          <div className="cag-prompt-box">
+            {pendingAttachments.length > 0 || pendingSelectedMessages ? (
+              <div className="cag-pending-attachments">
+                {pendingSelectedMessages ? (
+                  <span className="cag-attachment-tag">
+                    <MessagesSquare size={12} />
+                    <span>已选 {pendingSelectedMessages.messageIds.length} 条消息</span>
+                    <button
+                      type="button"
+                      className="cag-attachment-remove"
+                      aria-label="移除选中消息"
+                      onClick={() => setPendingSelectedMessages(null)}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ) : null}
+                {pendingAttachments.map((att, idx) => {
+                  const attKey = attachmentIdentityKey(att, idx);
+                  const previewSrc = att.kind === 'inline' ? att.dataUrl : att.kind === 'url' ? att.url : undefined;
+                  return (
+                    <span key={attKey} className="cag-attachment-tag">
+                      {previewSrc ? (
+                        <button
+                          type="button"
+                          className="cag-attachment-thumb-btn"
+                          aria-label={`预览 ${att.label || '图片'}`}
+                          onClick={() => ctx.media.openImage({ url: previewSrc, summary: att.label })}
+                        >
+                          <img src={previewSrc} alt={att.label || '附带图片'} className="cag-attachment-thumb" />
+                        </button>
+                      ) : (
+                        <ImageIcon size={12} />
+                      )}
+                      <span className="cag-attachment-label">{att.label || '附带图片'}</span>
+                      <button
+                        type="button"
+                        className="cag-attachment-remove"
+                        aria-label="移除图片"
+                        onClick={() => setPendingAttachments((prev) => prev.filter((_, itemIdx) => itemIdx !== idx))}
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  );
+                })}
+                {onMoveToNewSession && messages.length > 0 && !isBusy ? (
+                  <button
+                    type="button"
+                    className="cag-attachment-new-session"
+                    onClick={() =>
+                      onMoveToNewSession({
+                        prompt: draft,
+                        attachments: [...pendingAttachments],
+                        selectedMessages: pendingSelectedMessages,
+                      })
+                    }
+                  >
+                    在新对话中问
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
             <textarea
               ref={textareaRef}
               className="cag-prompt-input"
@@ -1945,38 +1926,62 @@ export function AgentChatPane({
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
             />
-            {activeRun ? (
-              <Button
-                variant="danger-soft"
-                size="sm"
-                isIconOnly
-                className="cag-prompt-btn"
-                onPress={handleStop}
-                aria-label="停止生成"
-              >
-                <Square size={12} />
-              </Button>
-            ) : (
-              <Button
-                variant="primary"
-                size="sm"
-                isIconOnly
-                className="cag-prompt-btn"
-                isDisabled={
-                  !selectedModel ||
-                  (!draft.trim() && pendingAttachments.length === 0 && !pendingSelectedMessages) ||
-                  loading ||
-                  isBusy
-                }
-                onPress={handleSubmit}
-                aria-label="发送"
-              >
-                <ArrowUp size={15} />
-              </Button>
-            )}
+            <div className="cag-prompt-footer">
+              <div className="cag-prompt-footer-left">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/gif,image/webp"
+                  multiple
+                  hidden
+                  onChange={handleFileInputChange}
+                />
+                <button
+                  type="button"
+                  className="cag-prompt-icon-btn"
+                  aria-label="添加图片"
+                  title="添加图片（也支持粘贴或拖入）"
+                  disabled={!selectedModel || loading || isBusy}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <ImagePlus size={15} />
+                </button>
+              </div>
+              <div className="cag-prompt-footer-right">
+                <ContextMeter context={session?.context} compact={compact} />
+                {activeRun ? (
+                  <Button
+                    variant="danger-soft"
+                    size="sm"
+                    isIconOnly
+                    className="cag-prompt-btn"
+                    onPress={handleStop}
+                    aria-label="停止生成"
+                  >
+                    <Square size={12} />
+                  </Button>
+                ) : (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    isIconOnly
+                    className="cag-prompt-btn"
+                    isDisabled={
+                      !selectedModel ||
+                      (!draft.trim() && pendingAttachments.length === 0 && !pendingSelectedMessages) ||
+                      loading ||
+                      isBusy
+                    }
+                    onPress={handleSubmit}
+                    aria-label="发送"
+                  >
+                    <ArrowUp size={15} />
+                  </Button>
+                )}
+              </div>
+            </div>
           </div>
         </div>
-        <ContextMeter context={session?.context} />
       </div>
 
       {draggingImages ? (
