@@ -1,3 +1,4 @@
+import type { Peer } from '@acidify/cecilia-plugin-sdk/model';
 import type { RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
 import { useSyncExternalStore } from 'react';
 
@@ -233,6 +234,18 @@ class AgentWorkspaceStore {
       scope: 'global',
     });
     // New sessions appear at the top of the sidebar list, so glide from above when switching from an older item.
+    const enterDirection: -1 | 0 | 1 = this.snapshot.activeSession ? -1 : 0;
+    this.update({ activeSession: created, enterDirection });
+    return created;
+  }
+
+  async createChatSession(peer: Peer, peerTitle?: string): Promise<AgentSession | null> {
+    if (!this.ctx) return null;
+    const created = await this.ctx.rpc.mutate<AgentSession>('sessions.getForChat', {
+      peer,
+      peerTitle,
+      fresh: true,
+    });
     const enterDirection: -1 | 0 | 1 = this.snapshot.activeSession ? -1 : 0;
     this.update({ activeSession: created, enterDirection });
     return created;

@@ -20,6 +20,7 @@ import {
   Download,
   MessageSquare,
   MessagesSquare,
+  PanelRightOpen,
   Pencil,
   Plus,
   Search,
@@ -32,8 +33,16 @@ import type { AgentSession, AgentSessionSummary } from '../types.ts';
 import { AgentChatPane, type AgentChatStarter } from './AgentChatPane.tsx';
 import { buildExportFilename, downloadMarkdownFile, formatSessionAsMarkdown } from './export-markdown.ts';
 import { ModelPicker } from './ModelPicker.tsx';
-import { consumePendingPrompt, subscribePendingPrompts, useAgentState } from './state.ts';
+import { consumePendingPrompt, dispatchCopilotSessionFocus, subscribePendingPrompts, useAgentState } from './state.ts';
 import { useWorkspaceStore, workspaceStore } from './workspace-store.ts';
+
+const COPILOT_SIDE_PANEL_ID = 'copilot';
+
+function openInChatCopilot(ctx: RendererExtensionContext, peer: Peer, sessionId: string): void {
+  dispatchCopilotSessionFocus({ peer, sessionId });
+  ctx.workspace.openChat(peer);
+  ctx.workspace.openSidePanel(COPILOT_SIDE_PANEL_ID);
+}
 
 const DEFAULT_VISIBLE_GLOBAL = 5;
 const DEFAULT_VISIBLE_PEER_FOLDERS = 5;
@@ -174,17 +183,18 @@ function SessionRow({
   );
 }
 
-export function NavWorkspaceSidebar() {
+export function NavWorkspaceSidebar({ ctx }: { ctx: RendererExtensionContext }) {
   const { globalSessions, chatSessions, runningSessionIds, activeSession, loadingList } = useWorkspaceStore();
   const [searchQuery, setSearchQuery] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<AgentSessionSummary | null>(null);
   const [renameTarget, setRenameTarget] = useState<AgentSessionSummary | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [renaming, setRenaming] = useState(false);
-  const [contextMenu, setContextMenu] = useState<{
-    item: AgentSessionSummary;
-    at: PluginContextMenuPosition;
-  } | null>(null);
+  const [contextMenu, setContextMenu] = useState<
+    | { kind: 'session'; item: AgentSessionSummary; at: PluginContextMenuPosition }
+    | { kind: 'folder'; folder: CopilotPeerFolder; at: PluginContextMenuPosition }
+    | null
+  >(null);
   const [chatSectionOpen, setChatSectionOpen] = useState(true);
   const [globalSectionOpen, setGlobalSectionOpen] = useState(true);
   const [chatFoldersExpanded, setChatFoldersExpanded] = useState(false);
@@ -385,14 +395,60 @@ export function NavWorkspaceSidebar() {
   const openSessionContextMenu = (item: AgentSessionSummary, event: MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
     setContextMenu({
+      kind: 'session',
       item,
       at: { x: event.clientX, y: event.clientY },
     });
   };
 
+  const openFolderContextMenu = (folder: CopilotPeerFolder, event: MouseEvent<HTMLDivElement>) => {
+    if (!folder.peer) return;
+    event.preventDefault();
+    setContextMenu({
+      kind: 'folder',
+      folder,
+      at: { x: event.clientX, y: event.clientY },
+    });
+  };
+
   const contextMenuItems: PluginContextMenuItem[] = [];
-  if (contextMenu) {
+  if (contextMenu?.kind === 'folder' && contextMenu.folder.peer) {
+    const folderPeer = contextMenu.folder.peer;
+    const folderTitle = contextMenu.folder.title;
+    contextMenuItems.push(
+      {
+        id: 'folder-open-chat',
+        label: '前往原聊天',
+        icon: <ArrowUpRight size={14} />,
+        onAction: () => ctx.workspace.openChat(folderPeer),
+      },
+      {
+        id: 'folder-new-chat',
+        label: '在此聊天新建对话',
+        icon: <Plus size={14} />,
+        onAction: () => void workspaceStore.createChatSession(folderPeer, folderTitle),
+      },
+    );
+  } else if (contextMenu?.kind === 'session') {
     const { item } = contextMenu;
+    if (item.scope === 'chat' && item.peer) {
+      const targetPeer = item.peer;
+      contextMenuItems.push(
+        {
+          id: 'open-in-copilot',
+          label: '在聊天旁栏打开',
+          icon: <PanelRightOpen size={14} />,
+          onAction: () => openInChatCopilot(ctx, targetPeer, item.id),
+        },
+        {
+          id: 'open-peer-chat',
+          label: '前往原聊天',
+          icon: <ArrowUpRight size={14} />,
+          onAction: () => ctx.workspace.openChat(targetPeer),
+        },
+        { type: 'separator', id: 'sep-nav' },
+      );
+    }
     contextMenuItems.push({
       id: 'rename',
       label: '重命名',
@@ -528,38 +584,73 @@ export function NavWorkspaceSidebar() {
 
                         return (
                           <div key={folder.key} className="cag-sidebar-folder">
-                            <button
-                              type="button"
-                              className="cag-sidebar-folder-toggle"
-                              aria-expanded={folderOpen}
-                              onClick={() =>
-                                setFolderOpenOverrides((prev) => ({
-                                  ...prev,
-                                  [folder.key]: !folderOpen,
-                                }))
-                              }
+                            <div
+                              className="cag-sidebar-folder-row"
+                              onContextMenu={(event) => openFolderContextMenu(folder, event)}
                             >
-                              <ChevronRight
-                                size={12}
-                                className={folderOpen ? 'cag-chevron cag-chevron-open' : 'cag-chevron'}
-                              />
-                              {folder.avatarSrc ? (
-                                <Avatar
-                                  src={folder.avatarSrc}
-                                  name={folder.title}
-                                  size="sm"
-                                  className="cag-sidebar-folder-avatar"
+                              <button
+                                type="button"
+                                className="cag-sidebar-folder-toggle"
+                                aria-expanded={folderOpen}
+                                onClick={() =>
+                                  setFolderOpenOverrides((prev) => ({
+                                    ...prev,
+                                    [folder.key]: !folderOpen,
+                                  }))
+                                }
+                              >
+                                <ChevronRight
+                                  size={12}
+                                  className={folderOpen ? 'cag-chevron cag-chevron-open' : 'cag-chevron'}
                                 />
-                              ) : (
-                                <MessagesSquare size={13} className="cag-sidebar-folder-icon" aria-hidden="true" />
-                              )}
-                              <span className="cag-sidebar-folder-name" title={folder.title}>
-                                {folder.title}
-                              </span>
-                              {!folderOpen && folderHasRunning ? (
-                                <Spinner size="sm" className="cag-sidebar-folder-spinner" />
+                                {folder.avatarSrc ? (
+                                  <Avatar
+                                    src={folder.avatarSrc}
+                                    name={folder.title}
+                                    size="sm"
+                                    className="cag-sidebar-folder-avatar"
+                                  />
+                                ) : (
+                                  <MessagesSquare size={13} className="cag-sidebar-folder-icon" aria-hidden="true" />
+                                )}
+                                <span className="cag-sidebar-folder-name" title={folder.title}>
+                                  {folder.title}
+                                </span>
+                                {!folderOpen && folderHasRunning ? (
+                                  <Spinner size="sm" className="cag-sidebar-folder-spinner" />
+                                ) : null}
+                              </button>
+                              {folder.peer ? (
+                                <div className="cag-sidebar-folder-actions">
+                                  <button
+                                    type="button"
+                                    className="cag-sidebar-folder-action"
+                                    title="在此聊天新建对话"
+                                    aria-label={`在 ${folder.title} 新建对话`}
+                                    onClick={() => {
+                                      if (folder.peer) {
+                                        void workspaceStore.createChatSession(folder.peer, folder.title);
+                                      }
+                                    }}
+                                  >
+                                    <Plus size={13} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="cag-sidebar-folder-action"
+                                    title={`前往「${folder.title}」`}
+                                    aria-label={`前往 ${folder.title}`}
+                                    onClick={() => {
+                                      if (folder.peer) {
+                                        ctx.workspace.openChat(folder.peer);
+                                      }
+                                    }}
+                                  >
+                                    <ArrowUpRight size={13} />
+                                  </button>
+                                </div>
                               ) : null}
-                            </button>
+                            </div>
                             <div
                               className={folderOpen ? 'cag-collapse cag-collapse-open' : 'cag-collapse'}
                               aria-hidden={!folderOpen}
@@ -783,6 +874,8 @@ export function NavWorkspaceMain({ ctx }: { ctx: RendererExtensionContext }) {
   }, []);
 
   const boundPeer = activeSession?.scope === 'chat' ? activeSession.peer : undefined;
+  const boundPeerLabel = boundPeer ? activeSession?.peerTitle?.trim() || String(boundPeer.uin) : undefined;
+  const boundPeerAvatar = peerAvatarUrl(boundPeer);
   const canExport = Boolean(activeSession && activeSession.messages.length > 0);
   const titleMotionClass =
     enterDirection < 0
@@ -799,26 +892,45 @@ export function NavWorkspaceMain({ ctx }: { ctx: RendererExtensionContext }) {
         }
       >
         <div key={activeSession?.id ?? 'empty'} className={titleMotionClass}>
-          <div className="cag-main-title">{activeSession?.title || '新对话'}</div>
-          {boundPeer ? (
-            <Tooltip
-              content={activeSession?.peerTitle ? `前往「${activeSession.peerTitle}」` : '前往原聊天'}
-              placement="bottom"
-            >
+          {boundPeer && boundPeerLabel ? (
+            <>
+              <Tooltip content={`前往「${boundPeerLabel}」`} placement="bottom">
+                <button
+                  type="button"
+                  className="app-no-drag cag-main-peer-btn"
+                  aria-label={`前往 ${boundPeerLabel}`}
+                  onClick={() => ctx.workspace.openChat(boundPeer)}
+                >
+                  {boundPeerAvatar ? (
+                    <Avatar src={boundPeerAvatar} name={boundPeerLabel} size="sm" className="cag-main-peer-avatar" />
+                  ) : (
+                    <MessagesSquare size={13} className="cag-shrink-0 cag-text-muted" aria-hidden="true" />
+                  )}
+                  <span className="cag-main-peer-name">{boundPeerLabel}</span>
+                  <ArrowUpRight size={12} className="cag-main-peer-arrow" aria-hidden="true" />
+                </button>
+              </Tooltip>
+              <ChevronRight size={13} className="cag-main-breadcrumb-sep" aria-hidden="true" />
+            </>
+          ) : null}
+          <div className="cag-main-title" title={activeSession?.title || '新对话'}>
+            {activeSession?.title || '新对话'}
+          </div>
+        </div>
+        <div className="cag-main-header-right app-no-drag">
+          {boundPeer && activeSession ? (
+            <Tooltip content="在聊天旁栏打开" placement="bottom">
               <Button
                 variant="ghost"
                 size="sm"
                 isIconOnly
-                className="app-no-drag cag-main-jump-btn"
-                aria-label="前往原聊天"
-                onPress={() => ctx.workspace.openChat(boundPeer)}
+                aria-label="在聊天旁栏打开"
+                onPress={() => openInChatCopilot(ctx, boundPeer, activeSession.id)}
               >
-                <ArrowUpRight size={14} />
+                <PanelRightOpen size={14} />
               </Button>
             </Tooltip>
           ) : null}
-        </div>
-        <div className="cag-main-header-right app-no-drag">
           {canExport && activeSession ? (
             <Tooltip content="导出 Markdown" placement="bottom">
               <Button

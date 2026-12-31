@@ -77,6 +77,39 @@ export function subscribePendingPrompts(listener: PromptListener): () => void {
   };
 }
 
+export interface PendingCopilotSessionFocus {
+  peer: Peer;
+  sessionId: string;
+}
+
+type CopilotFocusListener = (req: PendingCopilotSessionFocus) => void;
+
+let pendingCopilotFocus: PendingCopilotSessionFocus | null = null;
+const copilotFocusListeners = new Set<CopilotFocusListener>();
+
+export function dispatchCopilotSessionFocus(req: PendingCopilotSessionFocus): void {
+  pendingCopilotFocus = req;
+  for (const listener of copilotFocusListeners) {
+    listener(req);
+  }
+}
+
+export function consumeCopilotSessionFocus(peer: Peer): PendingCopilotSessionFocus | undefined {
+  if (!pendingCopilotFocus || peerKey(pendingCopilotFocus.peer) !== peerKey(peer)) {
+    return undefined;
+  }
+  const matched = pendingCopilotFocus;
+  pendingCopilotFocus = null;
+  return matched;
+}
+
+export function subscribeCopilotSessionFocus(listener: CopilotFocusListener): () => void {
+  copilotFocusListeners.add(listener);
+  return () => {
+    copilotFocusListeners.delete(listener);
+  };
+}
+
 export function matchesChatPrompt(req: PendingPromptRequest, peer: Peer): boolean {
   return req.target === 'chat' && Boolean(req.peer && peerKey(req.peer) === peerKey(peer));
 }

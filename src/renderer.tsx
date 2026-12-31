@@ -81,7 +81,7 @@ export default defineRendererPlugin({
       priority: 40,
       layout: 'custom',
       keepAlive: true,
-      renderSidebar: () => <NavWorkspaceSidebar />,
+      renderSidebar: () => <NavWorkspaceSidebar ctx={ctx} />,
       renderMain: () => <NavWorkspaceMain ctx={ctx} />,
     });
 

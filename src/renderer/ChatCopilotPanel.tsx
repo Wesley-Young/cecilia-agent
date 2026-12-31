@@ -8,11 +8,13 @@ import type { AgentSession, AgentSessionSummary, AgentStreamEvent } from '../typ
 import { AgentChatPane, type AgentChatStarter, type AgentDraftTransfer } from './AgentChatPane.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
 import {
+  consumeCopilotSessionFocus,
   consumePendingPrompt,
   matchesChatPrompt,
   type PendingPromptRequest,
   peekPendingPrompt,
   registerCopilotCloseHandler,
+  subscribeCopilotSessionFocus,
   subscribePendingPrompts,
   useAgentState,
 } from './state.ts';
@@ -150,15 +152,24 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
     setLoading(true);
     setHistoryOpen(false);
 
+    const pendingFocus = consumeCopilotSessionFocus(stablePeer);
     const pending = peekPendingPrompt((req) => matchesChatPrompt(req, stablePeer));
-    const wantsFresh = Boolean(pending?.startNewSession);
+    const wantsFresh = !pendingFocus && Boolean(pending?.startNewSession);
 
-    void Promise.all([
-      ctx.rpc.mutate<AgentSession>('sessions.getForChat', {
+    const loadPrimarySession = async (): Promise<AgentSession> => {
+      if (pendingFocus) {
+        const targeted = await ctx.rpc.query<AgentSession | null>('sessions.get', { id: pendingFocus.sessionId });
+        if (targeted) return targeted;
+      }
+      return ctx.rpc.mutate<AgentSession>('sessions.getForChat', {
         peer: stablePeer,
         peerTitle: convNameRef.current,
         fresh: wantsFresh,
-      }),
+      });
+    };
+
+    void Promise.all([
+      loadPrimarySession(),
       ctx.rpc.query<AgentSessionSummary[]>('sessions.listForChat', { peer: stablePeer }).catch(() => []),
     ])
       .then(([nextSession, nextHistory]) => {
@@ -174,6 +185,27 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
     return () => {
       cancelled = true;
     };
+  }, [ctx, isOpen, stablePeer]);
+
+  // Switch directly to a specific Copilot session when handed off from the Agent workspace while already open.
+  useEffect(() => {
+    if (!isOpen) return;
+    return subscribeCopilotSessionFocus((req) => {
+      if (!samePeer(req.peer, stablePeer)) return;
+      const consumed = consumeCopilotSessionFocus(stablePeer);
+      if (!consumed || sessionRef.current?.id === consumed.sessionId) return;
+      setHistoryOpen(false);
+      setLoading(true);
+      void ctx.rpc
+        .query<AgentSession | null>('sessions.get', { id: consumed.sessionId })
+        .then((full) => {
+          if (full) setSession(full);
+          setLoading(false);
+        })
+        .catch(() => {
+          setLoading(false);
+        });
+    });
   }, [ctx, isOpen, stablePeer]);
 
   // Keep per-chat history list live as messages are sent, renamed, or deleted.
