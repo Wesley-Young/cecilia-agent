@@ -20,7 +20,6 @@ import { join } from 'node:path';
 const PROVIDERS_KEY = 'providers';
 const SETTINGS_KEY = 'settings';
 const WEB_TOOLS_API_KEY_SECRET = 'deepseek_web_tools_apiKey';
-const FALLBACK_SESSION_PREFIX = 'session:';
 const MAX_SESSIONS = 100;
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
 const LOCAL_ATTACHMENT_ID_RE = /^[a-zA-Z0-9_-]+\.(png|jpg|gif|webp)$/;
@@ -288,6 +287,14 @@ export class AgentStore {
     return this.getStateSnapshot();
   }
 
+  private requireProfileDir(): string {
+    const profileDir = this.ctx.storage.getProfileDir();
+    if (!profileDir) {
+      throw new Error('请先登录账号');
+    }
+    return profileDir;
+  }
+
   private getSessionsDir(): string | null {
     const profileDir = this.ctx.storage.getProfileDir();
     if (!profileDir) return null;
@@ -305,17 +312,11 @@ export class AgentStore {
     sessionId: string,
     dataUrl: string,
     label?: string,
-  ): Promise<{ kind: 'local' | 'inline'; localId?: string; dataUrl?: string; mimeType: string; label?: string }> {
+  ): Promise<{ kind: 'local'; localId: string; mimeType: string; label?: string }> {
     const decoded = decodeInlineImageDataUrl(dataUrl);
-    const dir = this.getSessionAttachmentsDir(sessionId);
-    if (!dir) {
-      return {
-        kind: 'inline',
-        dataUrl,
-        mimeType: decoded.mimeType,
-        label,
-      };
-    }
+    const profileDir = this.requireProfileDir();
+    const safeSessionId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const dir = join(profileDir, 'attachments', safeSessionId);
     await mkdir(dir, { recursive: true });
     const localId = `att-${randomUUID().slice(0, 10)}.${decoded.ext}`;
     await writeFile(join(dir, localId), decoded.data);
@@ -367,46 +368,37 @@ export class AgentStore {
 
   async getSession(sessionId: string): Promise<AgentSession | null> {
     const dir = this.getSessionsDir();
-    if (dir) {
-      try {
-        const raw = await readFile(this.sessionFilePath(dir, sessionId), 'utf8');
-        const parsed = JSON.parse(raw) as AgentSession;
-        if (parsed && typeof parsed.id === 'string' && Array.isArray(parsed.messages)) {
-          return parsed;
-        }
-      } catch {
-        return null;
+    if (!dir) return null;
+    try {
+      const raw = await readFile(this.sessionFilePath(dir, sessionId), 'utf8');
+      const parsed = JSON.parse(raw) as AgentSession;
+      if (parsed && typeof parsed.id === 'string' && Array.isArray(parsed.messages)) {
+        return parsed;
       }
+    } catch {
+      // Missing or corrupted session file.
     }
-    const stored = await this.ctx.storage.profile.get<AgentSession>(`${FALLBACK_SESSION_PREFIX}${sessionId}`);
-    return stored ?? null;
+    return null;
   }
 
   async saveSession(session: AgentSession): Promise<void> {
-    const dir = this.getSessionsDir();
-    if (dir) {
-      await mkdir(dir, { recursive: true });
-      const target = this.sessionFilePath(dir, session.id);
-      const temp = `${target}.${randomUUID().slice(0, 6)}.tmp`;
-      await writeFile(temp, JSON.stringify(session), 'utf8');
-      await rename(temp, target);
-      return;
-    }
-    await this.ctx.storage.profile.set(`${FALLBACK_SESSION_PREFIX}${session.id}`, session);
+    const dir = join(this.requireProfileDir(), 'sessions');
+    await mkdir(dir, { recursive: true });
+    const target = this.sessionFilePath(dir, session.id);
+    const temp = `${target}.${randomUUID().slice(0, 6)}.tmp`;
+    await writeFile(temp, JSON.stringify(session), 'utf8');
+    await rename(temp, target);
   }
 
   async deleteSession(sessionId: string): Promise<void> {
     await this.clearSessionAttachments(sessionId);
     const dir = this.getSessionsDir();
-    if (dir) {
-      try {
-        await unlink(this.sessionFilePath(dir, sessionId));
-      } catch {
-        // Ignore missing session files.
-      }
-      return;
+    if (!dir) return;
+    try {
+      await unlink(this.sessionFilePath(dir, sessionId));
+    } catch {
+      // Ignore missing session files.
     }
-    await this.ctx.storage.profile.delete(`${FALLBACK_SESSION_PREFIX}${sessionId}`);
   }
 
   async createSession(input: {
@@ -494,37 +486,26 @@ export class AgentStore {
 
   private async readAllSessions(): Promise<AgentSession[]> {
     const dir = this.getSessionsDir();
-    if (dir) {
-      try {
-        const files = await readdir(dir);
-        const sessions: AgentSession[] = [];
-        for (const file of files) {
-          if (!file.endsWith('.json')) continue;
-          try {
-            const raw = await readFile(join(dir, file), 'utf8');
-            const parsed = JSON.parse(raw) as AgentSession;
-            if (parsed && typeof parsed.id === 'string' && Array.isArray(parsed.messages)) {
-              sessions.push(parsed);
-            }
-          } catch {
-            // Skip corrupted session files.
+    if (!dir) return [];
+    try {
+      const files = await readdir(dir);
+      const sessions: AgentSession[] = [];
+      for (const file of files) {
+        if (!file.endsWith('.json')) continue;
+        try {
+          const raw = await readFile(join(dir, file), 'utf8');
+          const parsed = JSON.parse(raw) as AgentSession;
+          if (parsed && typeof parsed.id === 'string' && Array.isArray(parsed.messages)) {
+            sessions.push(parsed);
           }
+        } catch {
+          // Skip corrupted session files.
         }
-        return sessions;
-      } catch {
-        return [];
       }
+      return sessions;
+    } catch {
+      return [];
     }
-
-    const keys = await this.ctx.storage.profile.keys(FALLBACK_SESSION_PREFIX);
-    const sessions: AgentSession[] = [];
-    for (const key of keys) {
-      const value = await this.ctx.storage.profile.get<AgentSession>(key);
-      if (value && typeof value.id === 'string' && Array.isArray(value.messages)) {
-        sessions.push(value);
-      }
-    }
-    return sessions;
   }
 
   private async pruneOldSessions(): Promise<void> {
