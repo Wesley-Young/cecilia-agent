@@ -2,10 +2,12 @@ import type { MainExtensionContext } from '@acidify/cecilia-plugin-sdk/main';
 import { type Peer, samePeer } from '@acidify/cecilia-plugin-sdk/model';
 
 import {
+  type AgentMessage,
   type AgentSession,
   type AgentSessionSummary,
   type AgentSettings,
   type AgentStateSnapshot,
+  type AgentToolCallRecord,
   DEFAULT_AGENT_SETTINGS,
   type ProviderConfig,
   type PublicProviderConfig,
@@ -102,6 +104,92 @@ function sanitizeModels(models: readonly string[]): string[] {
     result.push(trimmed);
   }
   return result;
+}
+
+interface PersistedAgentMessage extends Omit<AgentMessage, 'text'> {
+  text?: string;
+}
+
+interface PersistedAgentSession extends Omit<AgentSession, 'messages' | 'activeRunId' | 'activeAssistantMessageId'> {
+  messages: PersistedAgentMessage[];
+}
+
+export function sessionHasRedundantMessageFields(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const messages = (raw as { messages?: unknown }).messages;
+  if (!Array.isArray(messages)) return false;
+  for (const item of messages) {
+    if (!item || typeof item !== 'object') continue;
+    const msg = item as Record<string, unknown>;
+    if (Array.isArray(msg.parts) && msg.parts.length > 0) {
+      if ('text' in msg || 'reasoning' in msg || 'toolCalls' in msg) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function serializeMessageForDisk(msg: AgentMessage): PersistedAgentMessage {
+  if (msg.role === 'assistant' && msg.parts && msg.parts.length > 0) {
+    const { text: _text, reasoning: _reasoning, toolCalls: _toolCalls, ...rest } = msg;
+    return rest;
+  }
+  return msg;
+}
+
+export function serializeSessionForDisk(session: AgentSession): PersistedAgentSession {
+  const { activeRunId: _runId, activeAssistantMessageId: _msgId, messages, ...rest } = session;
+  return {
+    ...rest,
+    messageCount: messages.length,
+    messages: messages.map(serializeMessageForDisk),
+  };
+}
+
+function hydrateMessageFromDisk(raw: PersistedAgentMessage): AgentMessage {
+  const parts = Array.isArray(raw.parts) && raw.parts.length > 0 ? raw.parts : undefined;
+  if (!parts) {
+    return {
+      ...raw,
+      text: typeof raw.text === 'string' ? raw.text : '',
+    };
+  }
+
+  const textBlocks: string[] = [];
+  let reasoning = '';
+  const toolCalls: AgentToolCallRecord[] = [];
+
+  for (const part of parts) {
+    if (part.type === 'text') {
+      if (part.text) textBlocks.push(part.text);
+    } else if (part.type === 'reasoning') {
+      if (part.text) reasoning += part.text;
+    } else if (part.type === 'tool-call') {
+      toolCalls.push(part.toolCall);
+    }
+  }
+
+  const derivedText = textBlocks.join('\n\n');
+  const fallbackText = typeof raw.text === 'string' ? raw.text : '';
+  const text = derivedText || fallbackText;
+
+  return {
+    ...raw,
+    text,
+    reasoning: reasoning.trim() ? reasoning : undefined,
+    toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+    parts,
+  };
+}
+
+export function hydrateSessionFromDisk(raw: PersistedAgentSession): AgentSession {
+  const messages = raw.messages.map(hydrateMessageFromDisk);
+  return {
+    ...raw,
+    messageCount: messages.length,
+    messages,
+  };
 }
 
 export function toSessionSummary(session: AgentSession): AgentSessionSummary {
@@ -371,9 +459,9 @@ export class AgentStore {
     if (!dir) return null;
     try {
       const raw = await readFile(this.sessionFilePath(dir, sessionId), 'utf8');
-      const parsed = JSON.parse(raw) as AgentSession;
+      const parsed = JSON.parse(raw) as PersistedAgentSession;
       if (parsed && typeof parsed.id === 'string' && Array.isArray(parsed.messages)) {
-        return parsed;
+        return hydrateSessionFromDisk(parsed);
       }
     } catch {
       // Missing or corrupted session file.
@@ -386,7 +474,7 @@ export class AgentStore {
     await mkdir(dir, { recursive: true });
     const target = this.sessionFilePath(dir, session.id);
     const temp = `${target}.${randomUUID().slice(0, 6)}.tmp`;
-    await writeFile(temp, JSON.stringify(session), 'utf8');
+    await writeFile(temp, JSON.stringify(serializeSessionForDisk(session)), 'utf8');
     await rename(temp, target);
   }
 
@@ -494,9 +582,9 @@ export class AgentStore {
         if (!file.endsWith('.json')) continue;
         try {
           const raw = await readFile(join(dir, file), 'utf8');
-          const parsed = JSON.parse(raw) as AgentSession;
+          const parsed = JSON.parse(raw) as PersistedAgentSession;
           if (parsed && typeof parsed.id === 'string' && Array.isArray(parsed.messages)) {
-            sessions.push(parsed);
+            sessions.push(hydrateSessionFromDisk(parsed));
           }
         } catch {
           // Skip corrupted session files.
