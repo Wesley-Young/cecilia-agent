@@ -2,10 +2,10 @@ import { type Peer, peerKey } from '@acidify/cecilia-plugin-sdk/model';
 import { createSearchIndex, getCeciliaSdk, type RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
 import {
   AlertDialog,
-  Avatar,
   Button,
   ContextMenu,
   Dialog,
+  PeerAvatar,
   type PluginContextMenuItem,
   type PluginContextMenuPosition,
   Spinner,
@@ -71,16 +71,8 @@ interface CopilotPeerFolder {
   key: string;
   peer?: Peer;
   title: string;
-  avatarSrc?: string;
   latestUpdatedAt: number;
   sessions: AgentSessionSummary[];
-}
-
-function peerAvatarUrl(peer: Peer | undefined): string | undefined {
-  if (!peer) return undefined;
-  if (peer.scene === 'group') return `/avatars/group/${peer.uin}/100`;
-  if (peer.scene === 'friend') return `/avatars/friend/${peer.uin}/100`;
-  return undefined;
 }
 
 function groupChatSessionsByPeer(sessions: readonly AgentSessionSummary[]): CopilotPeerFolder[] {
@@ -101,7 +93,6 @@ function groupChatSessionsByPeer(sessions: readonly AgentSessionSummary[]): Copi
         key,
         peer: item.peer,
         title: item.peerTitle?.trim() || (item.peer ? String(item.peer.uin) : '未知会话'),
-        avatarSrc: peerAvatarUrl(item.peer),
         latestUpdatedAt: item.updatedAt,
         sessions: [item],
       });
@@ -596,11 +587,11 @@ export function NavWorkspaceSidebar({ ctx }: { ctx: RendererExtensionContext }) 
                                   size={12}
                                   className={folderOpen ? 'cag-chevron cag-chevron-open' : 'cag-chevron'}
                                 />
-                                {folder.avatarSrc ? (
-                                  <Avatar
-                                    src={folder.avatarSrc}
+                                {folder.peer ? (
+                                  <PeerAvatar
+                                    peer={folder.peer}
                                     name={folder.title}
-                                    size="sm"
+                                    size="2xs"
                                     className="cag-sidebar-folder-avatar"
                                   />
                                 ) : (
@@ -868,7 +859,6 @@ export function NavWorkspaceMain({ ctx }: { ctx: RendererExtensionContext }) {
 
   const boundPeer = activeSession?.scope === 'chat' ? activeSession.peer : undefined;
   const boundPeerLabel = boundPeer ? activeSession?.peerTitle?.trim() || String(boundPeer.uin) : undefined;
-  const boundPeerAvatar = peerAvatarUrl(boundPeer);
   const canExport = Boolean(activeSession && activeSession.messages.length > 0);
   const titleMotionClass =
     enterDirection < 0
@@ -894,11 +884,7 @@ export function NavWorkspaceMain({ ctx }: { ctx: RendererExtensionContext }) {
                   aria-label={`前往 ${boundPeerLabel}`}
                   onClick={() => ctx.workspace.openChat(boundPeer)}
                 >
-                  {boundPeerAvatar ? (
-                    <Avatar src={boundPeerAvatar} name={boundPeerLabel} size="sm" className="cag-main-peer-avatar" />
-                  ) : (
-                    <MessagesSquare size={13} className="cag-shrink-0 cag-text-muted" aria-hidden="true" />
-                  )}
+                  <PeerAvatar peer={boundPeer} name={boundPeerLabel} size="2xs" className="cag-main-peer-avatar" />
                   <span className="cag-main-peer-name">{boundPeerLabel}</span>
                   <ArrowUpRight size={12} className="cag-main-peer-arrow" aria-hidden="true" />
                 </button>

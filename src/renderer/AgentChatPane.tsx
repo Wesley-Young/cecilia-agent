@@ -1,6 +1,6 @@
 import type { Peer } from '@acidify/cecilia-plugin-sdk/model';
 import { getCeciliaSdk, type RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
-import { Avatar, Button, Card, Chip, Spinner, toast } from '@acidify/cecilia-plugin-sdk/ui';
+import { Avatar, Button, Card, Chip, PeerAvatar, Spinner, toast } from '@acidify/cecilia-plugin-sdk/ui';
 import {
   AlertCircle,
   ArrowDown,
@@ -733,14 +733,14 @@ const UserFeedRow = memo(function UserFeedRow({
   sessionId,
   message,
   authorName,
-  avatarSrc,
+  authorPeer,
   entering,
 }: {
   ctx: RendererExtensionContext;
   sessionId: string;
   message: AgentMessage;
   authorName: string;
-  avatarSrc?: string;
+  authorPeer?: Peer;
   entering?: boolean;
 }) {
   const handlePreviewAttachment = (att: AgentImageAttachment) => {
@@ -780,7 +780,11 @@ const UserFeedRow = memo(function UserFeedRow({
       className={entering ? 'cag-feed-row cag-feed-row-user cag-anim-msg-enter' : 'cag-feed-row cag-feed-row-user'}
     >
       <div className="cag-feed-avatar">
-        <Avatar src={avatarSrc} name={authorName} size="sm" className="cag-avatar-circle" />
+        {authorPeer ? (
+          <PeerAvatar peer={authorPeer} name={authorName} size="sm" className="cag-avatar-circle" />
+        ) : (
+          <Avatar name={authorName} size="sm" className="cag-avatar-circle" />
+        )}
       </div>
       <div className="cag-feed-head">
         <span className="cag-feed-author">{authorName}</span>
@@ -1075,7 +1079,7 @@ export function AgentChatPane({
 }: AgentChatPaneProps) {
   const account = ctx.account.useAccount();
   const selfName = account.self?.nickname?.trim() || '你';
-  const selfAvatarSrc = account.self?.uin ? `/avatars/friend/${account.self.uin}/100` : undefined;
+  const selfPeer: Peer | undefined = account.self?.uin ? { scene: 'friend', uin: account.self.uin } : undefined;
 
   const [draft, setDraft] = useState('');
   const [caretPos, setCaretPos] = useState(0);
@@ -1984,7 +1988,7 @@ export function AgentChatPane({
                     sessionId={sessionId ?? ''}
                     message={msg}
                     authorName={selfName}
-                    avatarSrc={selfAvatarSrc}
+                    authorPeer={selfPeer}
                     entering={enteringIds.has(msg.id)}
                   />
                 ) : (
@@ -2063,7 +2067,7 @@ export function AgentChatPane({
                       onClick={() => insertAtCandidate(item)}
                     >
                       <span className="cag-at-person">
-                        <Avatar src={item.avatarSrc} name={item.name} size="sm" className="cag-at-avatar" />
+                        <PeerAvatar peer={item.peer} name={item.name} size="xs" className="cag-at-avatar" />
                         <span className="cag-at-name">{item.name}</span>
                         {item.kind === 'group' ? (
                           <span className="cag-at-kind" aria-label="群聊">

@@ -98,6 +98,8 @@ export default defineRendererPlugin({
     ctx.slots.register('chat.header.actions', {
       id: 'copilot-toggle',
       priority: 30,
+      label: 'Copilot',
+      renderIcon: (sizeClass) => <Bot className={sizeClass} />,
       render: ({ activeSidePanel, openSidePanel, closeSidePanel }) => (
         <CopilotHeaderButton
           activeSidePanel={activeSidePanel}

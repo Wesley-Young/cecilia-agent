@@ -24,7 +24,7 @@ export interface AtPersonCandidate {
   name: string;
   secondary?: string;
   uin: number;
-  avatarSrc: string;
+  peer: Peer;
   searchNames: string[];
   tier: number;
   recentOrder: number;
@@ -36,7 +36,7 @@ export interface AtGroupCandidate {
   name: string;
   secondary?: string;
   uin: number;
-  avatarSrc: string;
+  peer: Peer;
   searchNames: string[];
   tier: number;
   recentOrder: number;
@@ -119,7 +119,7 @@ export function useAtCandidates(
             name: display,
             secondary,
             uin: m.uin,
-            avatarSrc: `/avatars/friend/${m.uin}/100`,
+            peer: { scene: 'friend', uin: m.uin },
             searchNames,
             tier: m.uin === selfUin ? 1 : 0,
             recentOrder: m.lastSpokeAt || 0,
@@ -136,7 +136,7 @@ export function useAtCandidates(
             name: display,
             secondary,
             uin: g.uin,
-            avatarSrc: `/avatars/group/${g.uin}/100`,
+            peer: { scene: 'group', uin: g.uin },
             searchNames: Array.from(new Set([display, g.remark, g.name].filter(Boolean))),
             tier: 2,
             recentOrder: recentByPeer.get(peerKey({ scene: 'group', uin: g.uin })) ?? 0,
@@ -171,7 +171,7 @@ export function useAtCandidates(
           name,
           secondary,
           uin,
-          avatarSrc: `/avatars/friend/${uin}/100`,
+          peer: { scene: 'friend', uin },
           searchNames: Array.from(new Set(aliases.filter(Boolean))),
           tier,
           recentOrder,
@@ -216,7 +216,7 @@ export function useAtCandidates(
           name: display,
           secondary,
           uin: g.uin,
-          avatarSrc: `/avatars/group/${g.uin}/100`,
+          peer: { scene: 'group', uin: g.uin },
           searchNames: Array.from(new Set([display, g.remark, g.name].filter(Boolean))),
           tier: recentOrder > 0 ? recentTier : otherTier,
           recentOrder,
