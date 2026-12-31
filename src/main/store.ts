@@ -2,6 +2,7 @@ import type { MainExtensionContext } from '@acidify/cecilia-plugin-sdk/main';
 import { type Peer, samePeer } from '@acidify/cecilia-plugin-sdk/model';
 
 import {
+  type AcpProviderConfig,
   type AgentMessage,
   type AgentSession,
   type AgentSessionSummary,
@@ -109,11 +110,35 @@ function sanitizeModels(models: readonly string[]): string[] {
   return result;
 }
 
+function sanitizeAcpConfig(raw: AcpProviderConfig | undefined): AcpProviderConfig | undefined {
+  if (!raw) return undefined;
+  const command = raw.command.trim();
+  const args = Array.isArray(raw.args)
+    ? raw.args.map((item) => String(item).trim()).filter((item) => item.length > 0)
+    : [];
+  const cwd = raw.cwd?.trim() || undefined;
+  const thoughtLevel = raw.thoughtLevel?.trim() || undefined;
+  const mode = raw.mode?.trim() || undefined;
+  const permissionPolicy =
+    raw.permissionPolicy === 'ask' || raw.permissionPolicy === 'allow-all' ? raw.permissionPolicy : 'deny-local';
+  const preset = raw.preset || 'custom';
+  return {
+    preset,
+    command,
+    args,
+    ...(cwd ? { cwd } : {}),
+    permissionPolicy,
+    ...(thoughtLevel ? { thoughtLevel } : {}),
+    ...(mode ? { mode } : {}),
+  };
+}
+
 interface PersistedAgentMessage extends Omit<AgentMessage, 'text'> {
   text?: string;
 }
 
-interface PersistedAgentSession extends Omit<AgentSession, 'messages' | 'activeRunId' | 'activeAssistantMessageId'> {
+interface PersistedAgentSession
+  extends Omit<AgentSession, 'messages' | 'activeRunId' | 'activeAssistantMessageId' | 'pendingPermissions'> {
   messages: PersistedAgentMessage[];
 }
 
@@ -160,7 +185,13 @@ function serializeMessageForDisk(msg: AgentMessage): PersistedAgentMessage {
 }
 
 export function serializeSessionForDisk(session: AgentSession): PersistedAgentSession {
-  const { activeRunId: _runId, activeAssistantMessageId: _msgId, messages, ...rest } = session;
+  const {
+    activeRunId: _runId,
+    activeAssistantMessageId: _msgId,
+    pendingPermissions: _perms,
+    messages,
+    ...rest
+  } = session;
   return {
     ...rest,
     messageCount: messages.length,
@@ -328,16 +359,23 @@ export class AgentStore {
   async upsertProvider(input: UpsertProviderInput): Promise<AgentStateSnapshot> {
     const providers = await this.getProviders();
     const id = input.id?.trim() || `prov-${randomUUID().slice(0, 8)}`;
+    const acp = input.kind === 'acp' ? sanitizeAcpConfig(input.acp) : undefined;
+    if (input.kind === 'acp' && !acp?.command) {
+      throw new Error('请填写 ACP 可执行命令');
+    }
     const nextRecord: ProviderConfig = {
       id,
       name: input.name.trim() || '未命名供应商',
       kind: input.kind,
-      baseUrl: sanitizeBaseUrl(input.baseUrl),
+      baseUrl: input.kind === 'acp' ? '' : sanitizeBaseUrl(input.baseUrl),
       models: sanitizeModels(input.models),
       enabled: input.enabled,
+      ...(acp ? { acp } : {}),
     };
 
-    if (input.apiKey !== undefined) {
+    if (input.kind === 'acp') {
+      await this.ctx.secrets.delete(secretKeyForProvider(id));
+    } else if (input.apiKey !== undefined) {
       const trimmedKey = input.apiKey.trim();
       if (trimmedKey.length > 0) {
         await this.ctx.secrets.set(secretKeyForProvider(id), trimmedKey);

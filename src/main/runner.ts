@@ -3,10 +3,12 @@ import type { Peer, ReadableMediaTarget } from '@acidify/cecilia-plugin-sdk/mode
 import { generateText, type LanguageModel, type ModelMessage, type SystemModelMessage, streamText } from 'ai';
 
 import {
+  type AcpProviderConfig,
   type AgentContextSnapshot,
   type AgentImageAttachment,
   type AgentMessage,
   type AgentMessagePart,
+  type AgentPermissionRequest,
   type AgentSession,
   type AgentSettings,
   type AgentStreamEvent,
@@ -14,12 +16,29 @@ import {
   type AgentUsage,
   CONTEXT_COMPACT_THRESHOLD,
   type CompactSessionInput,
+  type FetchModelsOutput,
   type ProviderConfig,
   type ProviderKind,
   type RegenerateAgentInput,
+  type RespondPermissionInput,
   type RunAgentInput,
   type RunAgentOutput,
 } from '../types.ts';
+import type { AcpClient } from './acp/client.ts';
+import { AcpManager } from './acp/manager.ts';
+import {
+  type AcpContentBlock,
+  type AcpRequestPermissionParams,
+  type AcpRequestPermissionResult,
+  type AcpSessionInfoResult,
+  type AcpSessionUpdateParams,
+  extractTextFromAcpContent,
+  extractUsageFromPromptResult,
+  isCeciliaReadOnlyToolCall,
+  normalizePermissionOptions,
+  pickPermissionOption,
+  resolveCeciliaToolCall,
+} from './acp/protocol.ts';
 import { createLanguageModel } from './providers.ts';
 import { type AgentStore, decodeInlineImageDataUrl, toSessionSummary } from './store.ts';
 import { createCeciliaReadOnlyTools, createCeciliaToolRuntime, summarizeToolResult } from './tools.ts';
@@ -54,6 +73,11 @@ interface LiveRunRecord {
   assistantMessageId: string;
   session: AgentSession;
   controller: AbortController;
+}
+
+interface PendingPermissionEntry {
+  request: AgentPermissionRequest;
+  resolve: (result: AcpRequestPermissionResult) => void;
 }
 
 function formatError(error: unknown): string {
@@ -482,8 +506,109 @@ function deriveSessionTitle(prompt: string): string {
 }
 
 function stripTransientFields(session: AgentSession): AgentSession {
-  const { activeRunId: _runId, activeAssistantMessageId: _msgId, ...persisted } = session;
+  const { activeRunId: _runId, activeAssistantMessageId: _msgId, pendingPermissions: _perms, ...persisted } = session;
   return persisted;
+}
+
+async function buildAcpUserPromptBlocks(params: {
+  ctx: MainExtensionContext;
+  store: AgentStore;
+  sessionId: string;
+  currentUserMessage: AgentMessage;
+  selectedContextBlock: string | null;
+  supportsImagePrompt: boolean;
+  abortSignal: AbortSignal;
+}): Promise<AcpContentBlock[]> {
+  const { ctx, store, sessionId, currentUserMessage, selectedContextBlock, supportsImagePrompt, abortSignal } = params;
+  const baseText = formatUserPromptForModel(currentUserMessage);
+  const formattedText = selectedContextBlock ? `${baseText}\n\n${selectedContextBlock}` : baseText;
+  const blocks: AcpContentBlock[] = [{ type: 'text', text: formattedText }];
+
+  const attachments = currentUserMessage.attachments ?? [];
+  if (attachments.length === 0) return blocks;
+
+  if (!supportsImagePrompt) {
+    blocks.push({
+      type: 'text',
+      text: `[附带了 ${attachments.length} 张图片，但当前 ACP Harness 未声明支持直接传入图片内容]`,
+    });
+    return blocks;
+  }
+
+  for (const attachment of attachments) {
+    let data: Uint8Array | undefined;
+    let mimeType: string | undefined;
+
+    try {
+      if (attachment.kind === 'local' && attachment.localId) {
+        const stored = await store.readSessionAttachment(sessionId, attachment.localId);
+        data = stored.data;
+        mimeType = stored.mimeType;
+      } else if (attachment.kind === 'inline' && attachment.dataUrl) {
+        const decoded = decodeInlineImageDataUrl(attachment.dataUrl);
+        data = decoded.data;
+        mimeType = decoded.mimeType;
+      } else {
+        const target = toMediaTarget(attachment);
+        if (target) {
+          const media = await ctx.media.read(target, { maxBytes: MAX_ATTACHMENT_BYTES, signal: abortSignal });
+          data = media.data;
+          mimeType = media.mimeType;
+        }
+      }
+    } catch (error) {
+      blocks.push({ type: 'text', text: `[附带图片读取失败: ${formatError(error)}]` });
+      continue;
+    }
+
+    if (data && mimeType) {
+      blocks.push({
+        type: 'image',
+        data: Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64'),
+        mimeType,
+      });
+    }
+  }
+
+  return blocks;
+}
+
+function formatPriorHistoryForAcpBootstrap(history: readonly AgentMessage[], compactedSummary?: string): string | null {
+  const sections: string[] = [];
+  if (compactedSummary?.trim()) {
+    sections.push(`## 此前对话摘要\n${compactedSummary.trim()}`);
+  }
+  const lines: string[] = [];
+  for (const item of history.slice(-16)) {
+    if (!item.text.trim()) continue;
+    const roleLabel = item.role === 'user' ? '用户' : 'Agent';
+    lines.push(`[${roleLabel}] ${item.text.trim().slice(0, 2000)}`);
+  }
+  if (lines.length > 0) {
+    sections.push(`## 最近历史对话\n${lines.join('\n\n')}`);
+  }
+  if (sections.length === 0) return null;
+  return `[以下为切换或恢复前的对话上下文，请在此基础上继续回答]\n\n${sections.join('\n\n')}`;
+}
+
+function summarizeAcpToolOutput(rawOutput: unknown): string {
+  if (typeof rawOutput === 'string') {
+    const compact = rawOutput.replace(/\s+/g, ' ').trim();
+    if (!compact) return '已完成';
+    return compact.length > 48 ? `${compact.slice(0, 48)}…` : compact;
+  }
+  if (rawOutput && typeof rawOutput === 'object') {
+    const rec = rawOutput as Record<string, unknown>;
+    if (typeof rec.summary === 'string' && rec.summary.trim()) {
+      return rec.summary.trim();
+    }
+    const text = extractTextFromAcpContent(rec.content ?? rec);
+    if (text.trim()) {
+      const compact = text.replace(/\s+/g, ' ').trim();
+      return compact.length > 48 ? `${compact.slice(0, 48)}…` : compact;
+    }
+  }
+  return '已完成';
 }
 
 /**
@@ -527,17 +652,91 @@ class DeltaBatcher {
 export class AgentRunner {
   private readonly ctx: MainExtensionContext;
   private readonly store: AgentStore;
+  private readonly acpManager: AcpManager;
   private readonly activeRuns = new Map<string, LiveRunRecord>();
   private readonly liveBySession = new Map<string, LiveRunRecord>();
   private readonly compactingSessions = new Set<string>();
+  private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
+  private readonly liveRemoteSessions = new WeakMap<AcpClient, Set<string>>();
+  private readonly remoteSessionModels = new Map<string, string>();
 
   constructor(ctx: MainExtensionContext, store: AgentStore) {
     this.ctx = ctx;
     this.store = store;
+    this.acpManager = new AcpManager(ctx);
   }
 
   private emit(event: AgentStreamEvent) {
     this.ctx.rpc.emit('agent:event', event);
+  }
+
+  private getPendingPermissionsForSession(sessionId: string): AgentPermissionRequest[] {
+    const list: AgentPermissionRequest[] = [];
+    for (const entry of this.pendingPermissions.values()) {
+      if (entry.request.sessionId === sessionId) {
+        list.push(structuredClone(entry.request));
+      }
+    }
+    return list;
+  }
+
+  private cancelPendingPermissionsForRun(runId: string): void {
+    for (const [requestId, entry] of Array.from(this.pendingPermissions.entries())) {
+      if (entry.request.runId !== runId) continue;
+      this.pendingPermissions.delete(requestId);
+      entry.resolve({ outcome: { outcome: 'cancelled' } });
+      this.emit({
+        type: 'run:permission-resolved',
+        runId: entry.request.runId,
+        sessionId: entry.request.sessionId,
+        requestId,
+      });
+    }
+  }
+
+  respondPermission(input: RespondPermissionInput): boolean {
+    const entry = this.pendingPermissions.get(input.requestId);
+    if (!entry) return false;
+    this.pendingPermissions.delete(input.requestId);
+    const live = this.liveBySession.get(entry.request.sessionId);
+    if (live?.session.pendingPermissions) {
+      live.session.pendingPermissions = live.session.pendingPermissions.filter((p) => p.requestId !== input.requestId);
+    }
+    this.emit({
+      type: 'run:permission-resolved',
+      runId: entry.request.runId,
+      sessionId: entry.request.sessionId,
+      requestId: input.requestId,
+    });
+    if (!input.cancelled && input.optionId) {
+      entry.resolve({ outcome: { outcome: 'selected', optionId: input.optionId } });
+    } else {
+      entry.resolve({ outcome: { outcome: 'cancelled' } });
+    }
+    return true;
+  }
+
+  async probeAcpProvider(acp: AcpProviderConfig, signal?: AbortSignal): Promise<FetchModelsOutput> {
+    return this.acpManager.probeProvider(acp, signal);
+  }
+
+  invalidateAcpProvider(providerId: string): void {
+    this.acpManager.invalidateProvider(providerId);
+  }
+
+  async closeSessionBinding(session: AgentSession | null): Promise<void> {
+    if (!session) return;
+    this.acpManager.mcpServer.removeScope(session.id);
+    if (session.acpBinding) {
+      const { providerId, remoteSessionId } = session.acpBinding;
+      this.remoteSessionModels.delete(remoteSessionId);
+      await this.acpManager.closeRemoteSession(providerId, remoteSessionId);
+    }
+  }
+
+  dispose(): void {
+    this.cancelAll();
+    this.acpManager.dispose();
   }
 
   /**
@@ -552,18 +751,22 @@ export class AgentRunner {
         ...session,
         activeRunId: null,
         activeAssistantMessageId: null,
+        pendingPermissions: undefined,
       };
     }
+    const perms = this.getPendingPermissionsForSession(session.id);
     return {
       ...structuredClone(live.session),
       activeRunId: live.runId,
       activeAssistantMessageId: live.assistantMessageId,
+      ...(perms.length > 0 ? { pendingPermissions: perms } : { pendingPermissions: undefined }),
     };
   }
 
   cancel(runId: string): boolean {
     const record = this.activeRuns.get(runId);
     if (!record) return false;
+    this.cancelPendingPermissionsForRun(runId);
     record.controller.abort();
     return true;
   }
@@ -571,12 +774,14 @@ export class AgentRunner {
   cancelSession(sessionId: string): boolean {
     const record = this.liveBySession.get(sessionId);
     if (!record) return false;
+    this.cancelPendingPermissionsForRun(record.runId);
     record.controller.abort();
     return true;
   }
 
   cancelAll(): void {
     for (const record of this.activeRuns.values()) {
+      this.cancelPendingPermissionsForRun(record.runId);
       record.controller.abort();
     }
     this.activeRuns.clear();
@@ -722,6 +927,7 @@ export class AgentRunner {
       boundPeer: input.peer ?? session.peer,
       boundPeerTitle: input.peerTitle ?? session.peerTitle,
       controller,
+      isRegenerate: false,
     });
 
     return {
@@ -819,6 +1025,7 @@ export class AgentRunner {
       boundPeer: input.peer ?? session.peer,
       boundPeerTitle: input.peerTitle ?? session.peerTitle,
       controller,
+      isRegenerate: true,
     });
 
     return {
@@ -850,6 +1057,9 @@ export class AgentRunner {
     }
 
     const { provider, modelId, apiKey } = await this.resolveModel(input.providerId, input.modelId);
+    if (provider.kind === 'acp') {
+      throw new Error('本地代理 (ACP) 自行管理上下文，无需手动压缩');
+    }
     const settings = await this.store.getSettings();
     const boundPeer = input.peer ?? session.peer;
     const boundPeerTitle = input.peerTitle ?? session.peerTitle;
@@ -963,6 +1173,7 @@ export class AgentRunner {
     boundPeer?: Peer;
     boundPeerTitle?: string;
     controller: AbortController;
+    isRegenerate?: boolean;
   }) {
     const {
       runId,
@@ -977,6 +1188,7 @@ export class AgentRunner {
       boundPeer,
       boundPeerTitle,
       controller,
+      isRegenerate,
     } = params;
 
     const parts: AgentMessagePart[] = assistantMessage.parts ?? [];
@@ -1075,6 +1287,30 @@ export class AgentRunner {
     };
 
     try {
+      if (provider.kind === 'acp') {
+        const acpOutcome = await this.runAcpTurn({
+          runId,
+          session,
+          priorHistory,
+          userMessage,
+          assistantMessage,
+          provider,
+          modelId,
+          settings,
+          boundPeer,
+          boundPeerTitle,
+          controller,
+          isRegenerate: Boolean(isRegenerate),
+          parts,
+          ensureTextPart,
+          ensureReasoningPart,
+          batcher,
+        });
+        usage = acpOutcome.usage;
+        aborted = acpOutcome.aborted;
+        return;
+      }
+
       const model = createLanguageModel(this.ctx, {
         kind: provider.kind,
         name: provider.name,
@@ -1368,6 +1604,7 @@ export class AgentRunner {
         this.ctx.logger.warn(`Agent run ${runId} failed: ${streamError}`, error);
       }
     } finally {
+      this.cancelPendingPermissionsForRun(runId);
       batcher.flush();
       if (session.context?.compacting) {
         updateContext({ compacting: false });
@@ -1427,6 +1664,446 @@ export class AgentRunner {
           aborted,
         });
       }
+    }
+  }
+
+  private markRemoteSessionKnown(client: AcpClient, remoteSessionId: string): void {
+    let known = this.liveRemoteSessions.get(client);
+    if (!known) {
+      known = new Set<string>();
+      this.liveRemoteSessions.set(client, known);
+    }
+    known.add(remoteSessionId);
+  }
+
+  private isRemoteSessionKnown(client: AcpClient, remoteSessionId: string): boolean {
+    return Boolean(this.liveRemoteSessions.get(client)?.has(remoteSessionId));
+  }
+
+  private async applyAcpSessionConfig(params: {
+    client: AcpClient;
+    remoteSessionId: string;
+    acpSessionInfo?: AcpSessionInfoResult;
+    modelId: string;
+    thoughtLevel?: string;
+    mode?: string;
+    forceApplyModel?: boolean;
+    signal: AbortSignal;
+  }): Promise<void> {
+    const { client, remoteSessionId, acpSessionInfo, modelId, thoughtLevel, mode, forceApplyModel, signal } = params;
+    const configOptions = acpSessionInfo?.configOptions ?? [];
+    const modelOpt = configOptions.find((opt) => opt.category === 'model' || opt.id === 'model');
+    const thoughtOpt = configOptions.find((opt) => opt.category === 'thought_level' || opt.id === 'thought_level');
+    const modeOpt = configOptions.find((opt) => opt.category === 'mode' || opt.id === 'mode');
+
+    const lastModel = this.remoteSessionModels.get(remoteSessionId);
+    const shouldSetModel = Boolean(modelId) && (forceApplyModel || lastModel !== modelId);
+
+    if (shouldSetModel) {
+      const modelInConfigChoices = Boolean(modelOpt?.options?.some((opt) => opt.value === modelId));
+      const modelInLegacyChoices = Boolean(
+        acpSessionInfo?.models?.availableModels?.some((item) => item.modelId === modelId),
+      );
+      if (modelOpt && (modelInConfigChoices || !modelInLegacyChoices)) {
+        if (modelOpt.currentValue !== modelId) {
+          await client.setConfigOption(remoteSessionId, modelOpt.id, modelId, signal);
+        }
+      } else if (modelInLegacyChoices) {
+        if (acpSessionInfo?.models?.currentModelId !== modelId) {
+          await client.setModel(remoteSessionId, modelId, signal);
+        }
+      } else {
+        // When updating a live session without fresh configOptions metadata, try standard configOption first then legacy setModel.
+        try {
+          await client.setConfigOption(remoteSessionId, 'model', modelId, signal);
+        } catch {
+          await client.setModel(remoteSessionId, modelId, signal).catch(() => undefined);
+        }
+      }
+      this.remoteSessionModels.set(remoteSessionId, modelId);
+    }
+
+    if (thoughtLevel && thoughtOpt && thoughtOpt.currentValue !== thoughtLevel) {
+      await client.setConfigOption(remoteSessionId, thoughtOpt.id, thoughtLevel, signal).catch((error) => {
+        this.ctx.logger.debug(`ACP thought_level config ignored: ${formatError(error)}`);
+      });
+    }
+
+    if (mode && modeOpt && modeOpt.currentValue !== mode) {
+      await client.setConfigOption(remoteSessionId, modeOpt.id, mode, signal).catch((error) => {
+        this.ctx.logger.debug(`ACP mode config ignored: ${formatError(error)}`);
+      });
+    }
+  }
+
+  private async runAcpTurn(params: {
+    runId: string;
+    session: AgentSession;
+    priorHistory: AgentMessage[];
+    userMessage: AgentMessage;
+    assistantMessage: AgentMessage;
+    provider: ProviderConfig;
+    modelId: string;
+    settings: AgentSettings;
+    boundPeer?: Peer;
+    boundPeerTitle?: string;
+    controller: AbortController;
+    isRegenerate: boolean;
+    parts: AgentMessagePart[];
+    ensureTextPart: () => { type: 'text'; id: string; text: string };
+    ensureReasoningPart: () => { type: 'reasoning'; id: string; text: string };
+    batcher: DeltaBatcher;
+  }): Promise<{ usage?: AgentUsage; aborted: boolean }> {
+    const {
+      runId,
+      session,
+      priorHistory,
+      userMessage,
+      assistantMessage,
+      provider,
+      modelId,
+      settings,
+      boundPeer,
+      boundPeerTitle,
+      controller,
+      isRegenerate,
+      parts,
+      ensureTextPart,
+      ensureReasoningPart,
+      batcher,
+    } = params;
+
+    const acp = provider.acp;
+    if (!acp) {
+      throw new Error(`供应商「${provider.name}」缺少 ACP 配置`);
+    }
+
+    const { client, release } = await this.acpManager.acquireClient(provider, controller.signal);
+    const recentMcpSummaries = new Map<string, string[]>();
+
+    try {
+      const cwd = await this.acpManager.resolveWorkspaceCwd(acp);
+      const webToolsApiKey = await this.store.resolveWebToolsApiKey();
+      const existingRuntime = this.acpManager.mcpServer.getScopeRuntime(session.id);
+      const toolRuntime = existingRuntime ?? createCeciliaToolRuntime(this.ctx, boundPeer);
+
+      const endpoint = await this.acpManager.mcpServer.upsertScope(session.id, {
+        boundPeer,
+        runtime: toolRuntime,
+        webFetchEnabled: settings.webFetchEnabled,
+        webToolsApiKey,
+        getAbortSignal: () => controller.signal,
+        onToolCompleted: (toolName, summary) => {
+          const queue = recentMcpSummaries.get(toolName) ?? [];
+          queue.push(summary);
+          recentMcpSummaries.set(toolName, queue);
+        },
+      });
+
+      const mcpServers = this.acpManager.buildMcpServerEntry(client, endpoint);
+      const system = buildSystemPrompt(this.ctx, settings, boundPeer, boundPeerTitle);
+
+      let remoteSessionId: string | undefined;
+      let acpSessionInfo: AcpSessionInfoResult | undefined;
+      let isFreshRemoteSession = false;
+
+      const binding = session.acpBinding;
+      const canReuseBinding =
+        !isRegenerate && Boolean(binding && binding.providerId === provider.id && binding.cwd === cwd);
+
+      if (canReuseBinding && binding) {
+        if (this.isRemoteSessionKnown(client, binding.remoteSessionId)) {
+          remoteSessionId = binding.remoteSessionId;
+        } else if (client.supportsLoadSession || client.supportsResumeSession) {
+          try {
+            acpSessionInfo = await client.loadSession(
+              {
+                sessionId: binding.remoteSessionId,
+                cwd,
+                mcpServers,
+              },
+              controller.signal,
+            );
+            remoteSessionId = acpSessionInfo.sessionId;
+            this.markRemoteSessionKnown(client, remoteSessionId);
+          } catch (error) {
+            this.ctx.logger.debug(`ACP session load failed, starting fresh session: ${formatError(error)}`);
+          }
+        }
+      }
+
+      if (!remoteSessionId) {
+        if (isRegenerate && binding && binding.providerId === provider.id) {
+          await this.acpManager.closeRemoteSession(binding.providerId, binding.remoteSessionId);
+        }
+        const meta = client.supportsAntigravitySystemPromptAppend
+          ? { antigravity: { systemPrompt: { append: system } } }
+          : undefined;
+        acpSessionInfo = await client.newSession({ cwd, mcpServers, meta }, controller.signal);
+        remoteSessionId = acpSessionInfo.sessionId;
+        isFreshRemoteSession = true;
+        this.markRemoteSessionKnown(client, remoteSessionId);
+        session.acpBinding = {
+          providerId: provider.id,
+          remoteSessionId,
+          cwd,
+        };
+      }
+
+      await this.applyAcpSessionConfig({
+        client,
+        remoteSessionId,
+        acpSessionInfo,
+        modelId,
+        thoughtLevel: acp.thoughtLevel,
+        mode: acp.mode,
+        forceApplyModel: isFreshRemoteSession,
+        signal: controller.signal,
+      });
+
+      const selectedContextBlock =
+        userMessage.selectedMessages && userMessage.selectedMessages.messageIds.length > 0
+          ? await toolRuntime
+              .formatSelectedMessagesBlock(
+                userMessage.selectedMessages.peer,
+                userMessage.selectedMessages.peerTitle,
+                userMessage.selectedMessages.messageIds,
+                controller.signal,
+              )
+              .catch(() => null)
+          : null;
+
+      const promptBlocks: AcpContentBlock[] = [];
+      if (isFreshRemoteSession && !client.supportsAntigravitySystemPromptAppend) {
+        promptBlocks.push({ type: 'text', text: `[系统指令]\n${system}` });
+      }
+      if (isFreshRemoteSession && priorHistory.length > 0) {
+        const { summary: activeSummary, messages: effectiveHistory } = resolveEffectiveHistory(priorHistory, session);
+        const bootstrap = formatPriorHistoryForAcpBootstrap(effectiveHistory, activeSummary);
+        if (bootstrap) {
+          promptBlocks.push({ type: 'text', text: bootstrap });
+        }
+      }
+
+      const userBlocks = await buildAcpUserPromptBlocks({
+        ctx: this.ctx,
+        store: this.store,
+        sessionId: session.id,
+        currentUserMessage: userMessage,
+        selectedContextBlock,
+        supportsImagePrompt: client.supportsImagePrompt,
+        abortSignal: controller.signal,
+      });
+      promptBlocks.push(...userBlocks);
+
+      const handleUpdate = (params: AcpSessionUpdateParams) => {
+        const upd = params.update;
+        if (!upd || typeof upd.sessionUpdate !== 'string') return;
+
+        switch (upd.sessionUpdate) {
+          case 'agent_thought_chunk': {
+            const delta = extractTextFromAcpContent(upd.content);
+            if (!delta) break;
+            const target = ensureReasoningPart();
+            target.text += delta;
+            assistantMessage.reasoning = (assistantMessage.reasoning ?? '') + delta;
+            batcher.push('reasoning', target.id, delta);
+            break;
+          }
+
+          case 'agent_message_chunk': {
+            const delta = extractTextFromAcpContent(upd.content);
+            if (!delta) break;
+            const target = ensureTextPart();
+            const isNewBlockAfterContent = target.text.length === 0 && assistantMessage.text.length > 0;
+            target.text += delta;
+            assistantMessage.text += isNewBlockAfterContent ? `\n\n${delta}` : delta;
+            batcher.push('text', target.id, delta);
+            break;
+          }
+
+          case 'tool_call':
+          case 'tool_call_update': {
+            const toolCallId = upd.toolCallId?.trim() || `acp-tc-${randomUUID().slice(0, 8)}`;
+            const resolvedCecilia = resolveCeciliaToolCall({
+              title: upd.title,
+              rawInput: upd.rawInput,
+              meta: upd._meta,
+            });
+            const normalizedName = resolvedCecilia?.toolName ?? upd.title?.trim() ?? upd.kind?.trim() ?? 'tool';
+            const normalizedArgs = resolvedCecilia?.args ?? upd.rawInput ?? {};
+            const existing = assistantMessage.toolCalls?.find((c) => c.toolCallId === toolCallId);
+
+            if (!existing) {
+              batcher.flush();
+              const record: AgentToolCallRecord = {
+                toolCallId,
+                toolName: normalizedName,
+                args: normalizedArgs,
+                status: 'running',
+                startedAt: Date.now(),
+              };
+              assistantMessage.toolCalls = [...(assistantMessage.toolCalls ?? []), record];
+              parts.push({ type: 'tool-call', toolCall: record });
+              this.emit({
+                type: 'run:tool-call',
+                runId,
+                sessionId: session.id,
+                assistantMessageId: assistantMessage.id,
+                toolCall: structuredClone(record),
+              });
+            } else if (upd.rawInput !== undefined) {
+              const prevObj = existing.args;
+              const isEmptyPrev =
+                !prevObj ||
+                (typeof prevObj === 'object' && Object.keys(prevObj as Record<string, unknown>).length === 0);
+              if (isEmptyPrev) {
+                existing.args = normalizedArgs;
+              }
+            }
+
+            const status = upd.status?.toLowerCase();
+            if (status === 'completed') {
+              batcher.flush();
+              const target = assistantMessage.toolCalls?.find((c) => c.toolCallId === toolCallId);
+              if (target && target.status === 'running') {
+                const finishedAt = Date.now();
+                const queuedSummary = recentMcpSummaries.get(target.toolName)?.shift();
+                const summary = queuedSummary ?? summarizeAcpToolOutput(upd.rawOutput);
+                target.status = 'done';
+                target.resultSummary = summary;
+                target.finishedAt = finishedAt;
+                this.emit({
+                  type: 'run:tool-result',
+                  runId,
+                  sessionId: session.id,
+                  assistantMessageId: assistantMessage.id,
+                  toolCallId,
+                  resultSummary: summary,
+                  finishedAt,
+                });
+              }
+            } else if (status === 'failed' || status === 'error' || status === 'cancelled') {
+              batcher.flush();
+              const target = assistantMessage.toolCalls?.find((c) => c.toolCallId === toolCallId);
+              if (target && target.status === 'running') {
+                const finishedAt = Date.now();
+                const errMsg =
+                  status === 'cancelled' ? '已拒绝或取消' : summarizeAcpToolOutput(upd.rawOutput) || '工具执行失败';
+                target.status = 'error';
+                target.error = errMsg;
+                target.finishedAt = finishedAt;
+                this.emit({
+                  type: 'run:tool-error',
+                  runId,
+                  sessionId: session.id,
+                  assistantMessageId: assistantMessage.id,
+                  toolCallId,
+                  error: errMsg,
+                  finishedAt,
+                });
+              }
+            }
+            break;
+          }
+        }
+      };
+
+      const handlePermissionRequest = async (
+        reqParams: AcpRequestPermissionParams,
+      ): Promise<AcpRequestPermissionResult> => {
+        const options = normalizePermissionOptions(reqParams.options);
+        const title = reqParams.toolCall?.title?.trim() || reqParams.toolCall?.kind?.trim() || '本地工具调用';
+        const isCeciliaTool = isCeciliaReadOnlyToolCall({
+          title: reqParams.toolCall?.title,
+          rawInput: reqParams.toolCall?.rawInput,
+          meta: reqParams.toolCall?._meta,
+        });
+
+        // Cecilia's own read-only MCP tools are safe to approve automatically.
+        if (isCeciliaTool) {
+          const allowId = pickPermissionOption(options, ['allow_always', 'allow_once']);
+          return allowId
+            ? { outcome: { outcome: 'selected', optionId: allowId } }
+            : { outcome: { outcome: 'cancelled' } };
+        }
+
+        if (acp.permissionPolicy === 'deny-local') {
+          const rejectId = pickPermissionOption(options, ['reject_once', 'reject_always']);
+          return rejectId
+            ? { outcome: { outcome: 'selected', optionId: rejectId } }
+            : { outcome: { outcome: 'cancelled' } };
+        }
+
+        if (acp.permissionPolicy === 'allow-all') {
+          const allowId = pickPermissionOption(options, ['allow_once', 'allow_always']);
+          return allowId
+            ? { outcome: { outcome: 'selected', optionId: allowId } }
+            : { outcome: { outcome: 'cancelled' } };
+        }
+
+        // Interactive user confirmation (`permissionPolicy === 'ask'`).
+        if (controller.signal.aborted || options.length === 0) {
+          return { outcome: { outcome: 'cancelled' } };
+        }
+
+        batcher.flush();
+        const requestId = `perm-${randomUUID().slice(0, 10)}`;
+        const request: AgentPermissionRequest = {
+          requestId,
+          runId,
+          sessionId: session.id,
+          assistantMessageId: assistantMessage.id,
+          toolCallId: reqParams.toolCall?.toolCallId,
+          title,
+          kind: reqParams.toolCall?.kind,
+          rawInput: reqParams.toolCall?.rawInput,
+          options,
+          createdAt: Date.now(),
+        };
+
+        return new Promise<AcpRequestPermissionResult>((resolve) => {
+          this.pendingPermissions.set(requestId, { request, resolve });
+          session.pendingPermissions = [...(session.pendingPermissions ?? []), request];
+          this.emit({
+            type: 'run:permission-request',
+            runId,
+            sessionId: session.id,
+            assistantMessageId: assistantMessage.id,
+            request: structuredClone(request),
+          });
+        });
+      };
+
+      const activeRemoteId = remoteSessionId;
+      const detachHandlers = client.setSessionHandlers(activeRemoteId, {
+        onUpdate: handleUpdate,
+        onPermissionRequest: handlePermissionRequest,
+      });
+
+      const onAbort = () => {
+        client.cancel(activeRemoteId);
+      };
+      controller.signal.addEventListener('abort', onAbort, { once: true });
+
+      try {
+        const promptResult = await client.prompt(
+          {
+            sessionId: activeRemoteId,
+            prompt: promptBlocks,
+          },
+          controller.signal,
+        );
+        return {
+          usage: extractUsageFromPromptResult(promptResult),
+          aborted: promptResult?.stopReason === 'cancelled' || controller.signal.aborted,
+        };
+      } finally {
+        controller.signal.removeEventListener('abort', onAbort);
+        detachHandlers();
+      }
+    } finally {
+      release();
     }
   }
 }

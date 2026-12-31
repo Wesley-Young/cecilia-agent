@@ -156,6 +156,15 @@ export const TOOL_LABELS: Record<string, string> = {
   web_fetch: '读取网页',
 };
 
+const MCP_SCHEMA_TOOL_RE = /[/\\]mcp[/\\]cecilia(?:_[a-z0-9]+)?[/\\]([a-z0-9_]+)\.json$/i;
+
 export function formatToolLabel(toolName: string): string {
-  return TOOL_LABELS[toolName] ?? toolName;
+  const direct = TOOL_LABELS[toolName];
+  if (direct) return direct;
+  const schemaMatch = MCP_SCHEMA_TOOL_RE.exec(toolName.trim());
+  if (schemaMatch?.[1]) {
+    const inner = TOOL_LABELS[schemaMatch[1]];
+    return inner ? `加载「${inner}」定义` : '加载工具定义';
+  }
+  return toolName;
 }

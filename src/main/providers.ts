@@ -95,6 +95,8 @@ export function createLanguageModel(ctx: MainExtensionContext, options: Resolved
       });
       return provider(modelId);
     }
+    case 'acp':
+      throw new Error('ACP 供应商通过本地 Harness 进程运行，不使用 HTTP 模型接口');
   }
 }
 
@@ -127,6 +129,8 @@ export async function fetchProviderModels(
       }
       url = `${baseUrl}/models?pageSize=100`;
       break;
+    case 'acp':
+      throw new Error('请使用 ACP 探测拉取本地 Harness 模型');
   }
 
   const response = await ctx.net.fetch(url, { method: 'GET', headers, signal });

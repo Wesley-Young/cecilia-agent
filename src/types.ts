@@ -2,7 +2,25 @@ import type { Peer } from '@acidify/cecilia-plugin-sdk/model';
 
 export const CONTEXT_COMPACT_THRESHOLD = 258_000;
 
-export type ProviderKind = 'openai-compatible' | 'openai' | 'anthropic' | 'google';
+export type ProviderKind = 'openai-compatible' | 'openai' | 'anthropic' | 'google' | 'acp';
+
+export type AcpHarnessPreset = 'agy' | 'claude-code' | 'codex' | 'opencode' | 'custom';
+
+export type AcpPermissionPolicy = 'deny-local' | 'ask' | 'allow-all';
+
+export interface AcpProviderConfig {
+  preset: AcpHarnessPreset;
+  command: string;
+  args: string[];
+  /** Optional working directory; omitted uses an isolated empty workspace inside the plugin profile directory. */
+  cwd?: string;
+  /** Local tool authorization policy for non-Cecilia tools (Cecilia read-only MCP tools are always allowed). */
+  permissionPolicy: AcpPermissionPolicy;
+  /** Optional default thinking/reasoning effort value (e.g. `low`, `medium`, `high`, `xhigh`). */
+  thoughtLevel?: string;
+  /** Optional default execution mode (e.g. `default`, `plan`, `auto`). */
+  mode?: string;
+}
 
 export interface ProviderConfig {
   id: string;
@@ -11,6 +29,8 @@ export interface ProviderConfig {
   baseUrl: string;
   models: string[];
   enabled: boolean;
+  /** Present when `kind === 'acp'`. */
+  acp?: AcpProviderConfig;
 }
 
 /** Provider record returned to the renderer (never exposes raw API keys). */
@@ -128,6 +148,37 @@ export interface AgentSessionSummary {
   updatedAt: number;
 }
 
+export interface AgentPermissionOption {
+  optionId: string;
+  name: string;
+  kind: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always';
+}
+
+export interface AgentPermissionRequest {
+  requestId: string;
+  runId: string;
+  sessionId: string;
+  assistantMessageId: string;
+  toolCallId?: string;
+  title: string;
+  kind?: string;
+  rawInput?: unknown;
+  options: AgentPermissionOption[];
+  createdAt: number;
+}
+
+export interface RespondPermissionInput {
+  requestId: string;
+  optionId?: string;
+  cancelled?: boolean;
+}
+
+export interface AgentSessionAcpBinding {
+  providerId: string;
+  remoteSessionId: string;
+  cwd: string;
+}
+
 export interface AgentSession extends AgentSessionSummary {
   messages: AgentMessage[];
   /** Rolling summary of earlier turns folded by auto-compaction. */
@@ -136,9 +187,13 @@ export interface AgentSession extends AgentSessionSummary {
   compactedUpToMessageId?: string;
   /** Latest known context occupancy for this session. */
   context?: AgentContextSnapshot;
+  /** Bound remote ACP session metadata when this conversation runs through an ACP harness. */
+  acpBinding?: AgentSessionAcpBinding;
   /** Present when the main process currently has an active streaming run for this session. */
   activeRunId?: string | null;
   activeAssistantMessageId?: string | null;
+  /** Transient pending permission requests waiting for user action during an active ACP run. */
+  pendingPermissions?: AgentPermissionRequest[];
 }
 
 export interface UpsertProviderInput {
@@ -150,6 +205,8 @@ export interface UpsertProviderInput {
   enabled: boolean;
   /** Omit to leave existing key untouched; pass empty string to clear; pass non-empty string to update. */
   apiKey?: string;
+  /** Present when `kind === 'acp'`. */
+  acp?: AcpProviderConfig;
 }
 
 export interface FetchModelsInput {
@@ -157,6 +214,23 @@ export interface FetchModelsInput {
   kind: ProviderKind;
   baseUrl: string;
   apiKey?: string;
+  acp?: AcpProviderConfig;
+}
+
+export interface AcpProbeSummary {
+  agentName?: string;
+  agentVersion?: string;
+  supportsHttpMcp: boolean;
+  supportsImagePrompt: boolean;
+  thoughtLevels?: Array<{ value: string; name: string }>;
+  modes?: Array<{ value: string; name: string; description?: string }>;
+  defaultThoughtLevel?: string;
+  defaultMode?: string;
+}
+
+export interface FetchModelsOutput {
+  models: string[];
+  acpProbe?: AcpProbeSummary;
 }
 
 export interface CreateSessionInput {
@@ -262,6 +336,19 @@ export type AgentStreamEvent =
       part: { type: 'compaction'; id: string; beforeTokens: number; afterTokens: number };
     }
   | {
+      type: 'run:permission-request';
+      runId: string;
+      sessionId: string;
+      assistantMessageId: string;
+      request: AgentPermissionRequest;
+    }
+  | {
+      type: 'run:permission-resolved';
+      runId: string;
+      sessionId: string;
+      requestId: string;
+    }
+  | {
       type: 'run:finish';
       runId: string;
       sessionId: string;
@@ -289,19 +376,35 @@ export type AgentStreamEvent =
       state: AgentStateSnapshot;
     };
 
-export const PROVIDER_KIND_LABELS: Record<ProviderKind, string> = {
+export const PROVIDER_KIND_LABELS = {
   openai: 'OpenAI Responses',
   'openai-compatible': 'OpenAI Chat Completions',
   anthropic: 'Anthropic Messages',
   google: 'Google Generative AI',
-};
+  acp: '本地代理 (ACP)',
+} satisfies Record<ProviderKind, string>;
 
-export const PROVIDER_DEFAULT_BASE_URLS: Record<ProviderKind, string> = {
+export const PROVIDER_DEFAULT_BASE_URLS = {
   openai: 'https://api.openai.com/v1',
   'openai-compatible': 'https://api.openai.com/v1',
   anthropic: 'https://api.anthropic.com/v1',
   google: 'https://generativelanguage.googleapis.com/v1beta',
-};
+  acp: '',
+} satisfies Record<ProviderKind, string>;
+
+export const ACP_PERMISSION_POLICY_LABELS = {
+  'deny-local': '仅 Cecilia 只读工具（推荐）',
+  ask: '本地工具每次确认',
+  'allow-all': '自动允许全部工具',
+} satisfies Record<AcpPermissionPolicy, string>;
+
+export const ACP_PRESETS = {
+  agy: { label: 'Antigravity', defaultName: 'Antigravity', command: 'agy', args: ['acp'] },
+  'claude-code': { label: 'Claude Code', defaultName: 'Claude Code', command: 'claude-code-acp', args: [] },
+  codex: { label: 'Codex', defaultName: 'Codex', command: 'codex-acp', args: [] },
+  opencode: { label: 'OpenCode', defaultName: 'OpenCode', command: 'opencode', args: ['acp'] },
+  custom: { label: '自定义命令', defaultName: '', command: '', args: [] },
+} satisfies Record<AcpHarnessPreset, { label: string; defaultName: string; command: string; args: string[] }>;
 
 export const DEFAULT_AGENT_SETTINGS: AgentSettings = {
   lastProviderId: '',

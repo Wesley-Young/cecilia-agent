@@ -1,5 +1,5 @@
 import { Button, Popover } from '@acidify/cecilia-plugin-sdk/ui';
-import { Check, ChevronDown, Cpu } from 'lucide-react';
+import { Check, ChevronDown, Cpu, Terminal } from 'lucide-react';
 import { useState } from 'react';
 
 import { type AgentStateSnapshot, PROVIDER_KIND_LABELS } from '../types.ts';
@@ -40,7 +40,11 @@ export function ModelPicker({ state, disabled, compact, onSelect }: ModelPickerP
           isDisabled={disabled}
           className={compact ? 'cag-model-trigger cag-model-trigger-compact' : 'cag-model-trigger'}
         >
-          <Cpu size={13} className="cag-shrink-0" />
+          {resolved?.provider.kind === 'acp' ? (
+            <Terminal size={13} className="cag-shrink-0" />
+          ) : (
+            <Cpu size={13} className="cag-shrink-0" />
+          )}
           <span
             className="cag-model-trigger-label"
             title={resolved ? `${resolved.provider.name} / ${resolved.modelId}` : undefined}

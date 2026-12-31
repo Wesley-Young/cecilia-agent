@@ -9,6 +9,7 @@ import type {
   CreateSessionInput,
   FetchModelsInput,
   RegenerateAgentInput,
+  RespondPermissionInput,
   RunAgentInput,
   UpdateAgentSettingsInput,
   UpsertProviderInput,
@@ -20,7 +21,7 @@ export default defineMainPlugin({
     const runner = new AgentRunner(ctx, store);
 
     ctx.subscriptions.add(() => {
-      runner.cancelAll();
+      runner.dispose();
     });
 
     const broadcastState = async () => {
@@ -42,17 +43,30 @@ export default defineMainPlugin({
 
     ctx.rpc.handle<UpsertProviderInput>('provider.upsert', async (input) => {
       const state = await store.upsertProvider(input);
+      if (input.id) {
+        runner.invalidateAcpProvider(input.id);
+      }
       ctx.rpc.emit('agent:event', { type: 'state:updated', state });
       return state;
     });
 
     ctx.rpc.handle<{ id: string }>('provider.delete', async ({ id }) => {
+      runner.invalidateAcpProvider(id);
       const state = await store.deleteProvider(id);
       ctx.rpc.emit('agent:event', { type: 'state:updated', state });
       return state;
     });
 
     ctx.rpc.handle<FetchModelsInput>('provider.fetchModels', async (input, signal) => {
+      if (input.kind === 'acp') {
+        const saved = input.providerId ? await store.getProvider(input.providerId) : undefined;
+        const acp = input.acp ?? saved?.acp;
+        if (!acp?.command.trim()) {
+          throw new Error('请先填写 ACP 可执行命令');
+        }
+        return runner.probeAcpProvider(acp, signal);
+      }
+
       const storedKey = input.providerId ? await store.getProviderApiKey(input.providerId) : undefined;
       const apiKey = input.apiKey !== undefined && input.apiKey.trim() !== '' ? input.apiKey.trim() : storedKey;
       const models = await fetchProviderModels(
@@ -120,12 +134,14 @@ export default defineMainPlugin({
       runner.cancelSession(id);
       const session = await store.getSession(id);
       if (!session) throw new Error('对话不存在');
+      await runner.closeSessionBinding(session);
       session.messages = [];
       session.messageCount = 0;
       session.title = '新对话';
       session.compactedSummary = undefined;
       session.compactedUpToMessageId = undefined;
       session.context = undefined;
+      session.acpBinding = undefined;
       session.updatedAt = Date.now();
       await store.clearSessionAttachments(id);
       await store.saveSession(session);
@@ -136,6 +152,8 @@ export default defineMainPlugin({
 
     ctx.rpc.handle<{ id: string }>('sessions.delete', async ({ id }) => {
       runner.cancelSession(id);
+      const existing = await store.getSession(id);
+      await runner.closeSessionBinding(existing);
       await store.deleteSession(id);
       ctx.rpc.emit('agent:event', { type: 'session:deleted', sessionId: id });
       return { ok: true };
@@ -155,6 +173,10 @@ export default defineMainPlugin({
 
     ctx.rpc.handle<{ runId: string }>('agent.cancel', async ({ runId }) => {
       return { cancelled: runner.cancel(runId) };
+    });
+
+    ctx.rpc.handle<RespondPermissionInput>('agent.permissionRespond', async (input) => {
+      return { ok: runner.respondPermission(input) };
     });
 
     ctx.rpc.handle<{ sessionId: string; localId: string }>('attachment.read', async ({ sessionId, localId }) => {

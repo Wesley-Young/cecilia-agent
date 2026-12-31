@@ -1,6 +1,6 @@
 import type { Peer } from '@acidify/cecilia-plugin-sdk/model';
 import { getCeciliaSdk, type RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
-import { Avatar, Button, Spinner, toast } from '@acidify/cecilia-plugin-sdk/ui';
+import { Avatar, Button, Card, Chip, Spinner, toast } from '@acidify/cecilia-plugin-sdk/ui';
 import {
   AlertCircle,
   ArrowDown,
@@ -14,6 +14,7 @@ import {
   ImagePlus,
   MessagesSquare,
   RotateCcw,
+  ShieldAlert,
   Square,
   Users,
   Wrench,
@@ -38,6 +39,7 @@ import {
   type AgentImageAttachment,
   type AgentMessage,
   type AgentMessagePart,
+  type AgentPermissionRequest,
   type AgentSelectedMessagesRef,
   type AgentSession,
   type AgentStateSnapshot,
@@ -47,6 +49,7 @@ import {
   CONTEXT_COMPACT_THRESHOLD,
   type CompactSessionInput,
   type RegenerateAgentInput,
+  type RespondPermissionInput,
   type RunAgentInput,
   type RunAgentOutput,
 } from '../types.ts';
@@ -534,6 +537,7 @@ const ToolCallCard = memo(function ToolCallCard({
   const [isOpen, setIsOpen] = useState(false);
   const durationMs = call.finishedAt && call.startedAt ? Math.max(0, call.finishedAt - call.startedAt) : undefined;
   const showInlinePending = !nested && waiting && call.status !== 'running';
+  const displayName = formatToolLabel(call.toolName);
 
   return (
     <div className={nested ? 'cag-work-nested-item' : 'cag-tool-item'}>
@@ -553,12 +557,20 @@ const ToolCallCard = memo(function ToolCallCard({
           )}
         </span>
         <Wrench size={12} className="cag-text-muted cag-shrink-0" />
-        <span className="cag-tool-name">{formatToolLabel(call.toolName)}</span>
+        <span className="cag-tool-name" title={displayName}>
+          {displayName}
+        </span>
         {call.resultSummary ? (
-          <span className="cag-tool-summary">{call.resultSummary}</span>
+          <span className="cag-tool-summary" title={call.resultSummary}>
+            {call.resultSummary}
+          </span>
         ) : call.error ? (
-          <span className="cag-tool-summary cag-text-danger">{call.error}</span>
-        ) : null}
+          <span className="cag-tool-summary cag-text-danger" title={call.error}>
+            {call.error}
+          </span>
+        ) : (
+          <span className="cag-tool-spacer" aria-hidden="true" />
+        )}
         {showInlinePending ? (
           <span className="cag-tool-pending">
             <Spinner size="sm" />
@@ -790,6 +802,97 @@ const UserFeedRow = memo(function UserFeedRow({
   );
 });
 
+const PermissionApprovalCard = memo(function PermissionApprovalCard({
+  request,
+  isPrimaryCard,
+  onRespond,
+}: {
+  request: AgentPermissionRequest;
+  isPrimaryCard: boolean;
+  onRespond: (input: RespondPermissionInput) => Promise<void>;
+}) {
+  const [submittingId, setSubmittingId] = useState<string | null>(null);
+  const [showArgs, setShowArgs] = useState(false);
+  const hasRawInput =
+    request.rawInput !== undefined &&
+    request.rawInput !== null &&
+    (typeof request.rawInput !== 'object' || Object.keys(request.rawInput as Record<string, unknown>).length > 0);
+
+  const primaryOptionId = isPrimaryCard
+    ? (request.options.find((opt) => opt.kind === 'allow_once')?.optionId ??
+      request.options.find((opt) => opt.kind === 'allow_always')?.optionId)
+    : undefined;
+
+  const choose = async (optionId?: string, cancelled?: boolean) => {
+    if (submittingId !== null) return;
+    const key = optionId ?? '__cancel__';
+    setSubmittingId(key);
+    try {
+      await onRespond({ requestId: request.requestId, optionId, cancelled });
+    } catch {
+      setSubmittingId(null);
+    }
+  };
+
+  return (
+    <Card variant="bubble" className="cag-perm-card cag-anim-msg-enter">
+      <div className="cag-perm-head">
+        <ShieldAlert size={14} className="cag-perm-icon" aria-hidden="true" />
+        <Chip color="warning" variant="soft" size="sm">
+          待确认
+        </Chip>
+      </div>
+      <div className="cag-perm-title">{request.title}</div>
+      {hasRawInput ? (
+        <div className="cag-perm-disclosure">
+          <button
+            type="button"
+            className="cag-perm-toggle"
+            aria-expanded={showArgs}
+            onClick={() => setShowArgs((v) => !v)}
+          >
+            <ChevronRight size={12} className={showArgs ? 'cag-chevron cag-chevron-open' : 'cag-chevron'} />
+            <span>查看参数</span>
+          </button>
+          <div className={showArgs ? 'cag-collapse cag-collapse-open' : 'cag-collapse'} aria-hidden={!showArgs}>
+            <div className="cag-collapse-inner">
+              <pre className="cag-perm-args">{safeJsonStringify(request.rawInput)}</pre>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      <div className="cag-perm-actions">
+        {request.options.map((opt) => {
+          const isReject = opt.kind === 'reject_once' || opt.kind === 'reject_always';
+          const variant = isReject ? 'danger-soft' : opt.optionId === primaryOptionId ? 'primary' : 'secondary';
+          return (
+            <Button
+              key={opt.optionId}
+              variant={variant}
+              size="sm"
+              isPending={submittingId === opt.optionId}
+              isDisabled={submittingId !== null && submittingId !== opt.optionId}
+              onPress={() => void choose(opt.optionId, false)}
+            >
+              {opt.name}
+            </Button>
+          );
+        })}
+        {request.options.length === 0 ? (
+          <Button
+            variant="danger-soft"
+            size="sm"
+            isPending={submittingId === '__cancel__'}
+            onPress={() => void choose(undefined, true)}
+          >
+            取消
+          </Button>
+        ) : null}
+      </div>
+    </Card>
+  );
+});
+
 const AssistantFeedRow = memo(function AssistantFeedRow({
   ctx,
   message,
@@ -797,7 +900,9 @@ const AssistantFeedRow = memo(function AssistantFeedRow({
   compacting,
   entering,
   canRegenerate,
+  pendingPermissions,
   onRegenerate,
+  onRespondPermission,
 }: {
   ctx: RendererExtensionContext;
   message: AgentMessage;
@@ -805,7 +910,9 @@ const AssistantFeedRow = memo(function AssistantFeedRow({
   compacting?: boolean;
   entering?: boolean;
   canRegenerate: boolean;
+  pendingPermissions?: readonly AgentPermissionRequest[];
   onRegenerate: () => void;
+  onRespondPermission: (input: RespondPermissionInput) => Promise<void>;
 }) {
   const parts = message.parts ?? [];
   const lastPart = parts.at(-1);
@@ -905,6 +1012,18 @@ const AssistantFeedRow = memo(function AssistantFeedRow({
             />
           );
         })}
+        {pendingPermissions && pendingPermissions.length > 0 ? (
+          <div className="cag-perm-list">
+            {pendingPermissions.map((req, idx) => (
+              <PermissionApprovalCard
+                key={req.requestId}
+                request={req}
+                isPrimaryCard={idx === 0}
+                onRespond={onRespondPermission}
+              />
+            ))}
+          </div>
+        ) : null}
         {showWaitingIndicator ? (
           <div className="cag-msg-pending">
             <Spinner size="sm" />
@@ -1274,6 +1393,25 @@ export function AgentChatPane({
           });
           break;
 
+        case 'run:permission-request':
+          flushDeltas();
+          onSessionChangeRef.current((prev) => {
+            if (!prev || prev.id !== sessionId) return prev;
+            const current = prev.pendingPermissions ?? [];
+            if (current.some((p) => p.requestId === event.request.requestId)) return prev;
+            return { ...prev, pendingPermissions: [...current, event.request] };
+          });
+          schedulePinBottom();
+          break;
+
+        case 'run:permission-resolved':
+          onSessionChangeRef.current((prev) => {
+            if (!prev || prev.id !== sessionId || !prev.pendingPermissions) return prev;
+            const next = prev.pendingPermissions.filter((p) => p.requestId !== event.requestId);
+            return { ...prev, pendingPermissions: next.length > 0 ? next : undefined };
+          });
+          break;
+
         case 'run:finish':
           flushDeltas();
           setActiveRun((prev) => (prev?.runId === event.runId ? null : prev));
@@ -1283,6 +1421,7 @@ export function AgentChatPane({
               ...prev,
               activeRunId: null,
               activeAssistantMessageId: null,
+              pendingPermissions: undefined,
               messages: prev.messages.map((msg) =>
                 msg.id === event.assistantMessageId ? { ...msg, usage: event.usage } : msg,
               ),
@@ -1299,6 +1438,7 @@ export function AgentChatPane({
               ...prev,
               activeRunId: null,
               activeAssistantMessageId: null,
+              pendingPermissions: undefined,
               messages: prev.messages.map((msg) =>
                 msg.id === event.assistantMessageId ? { ...msg, error: event.error } : msg,
               ),
@@ -1422,13 +1562,27 @@ export function AgentChatPane({
     void ctx.rpc.mutate('agent.cancel', { runId: activeRun.runId });
   };
 
+  const handleRespondPermission = useCallback(
+    async (input: RespondPermissionInput) => {
+      try {
+        await ctx.rpc.mutate('agent.permissionRespond', input);
+      } catch (error) {
+        toast.danger(error instanceof Error ? error.message : '操作失败');
+        throw error;
+      }
+    },
+    [ctx],
+  );
+
+  const isAcpModel = selectedModel?.provider.kind === 'acp';
   const isBusy = Boolean(activeRun) || manualCompacting || Boolean(session?.context?.compacting);
 
   const slashMatch = !slashDismissed && !isBusy ? SLASH_INPUT_RE.exec(draft) : null;
   const slashQuery = slashMatch ? slashMatch[1].toLowerCase() : null;
+  const availableSlashCommands = isAcpModel ? SLASH_COMMANDS.filter((cmd) => cmd.name !== 'compact') : SLASH_COMMANDS;
   const slashMatches =
     slashQuery !== null
-      ? SLASH_COMMANDS.filter((cmd) => cmd.name.startsWith(slashQuery) || cmd.name.includes(slashQuery))
+      ? availableSlashCommands.filter((cmd) => cmd.name.startsWith(slashQuery) || cmd.name.includes(slashQuery))
       : [];
   const activeSlashIndex = slashMatches.length > 0 ? Math.min(slashIndex, slashMatches.length - 1) : 0;
 
@@ -1828,7 +1982,9 @@ export function AgentChatPane({
                     compacting={activeRun?.assistantMessageId === msg.id && Boolean(session?.context?.compacting)}
                     entering={enteringIds.has(msg.id)}
                     canRegenerate={!activeRun && msg.id === lastAssistantId}
+                    pendingPermissions={session?.pendingPermissions?.filter((p) => p.assistantMessageId === msg.id)}
                     onRegenerate={() => void regenerateLast()}
+                    onRespondPermission={handleRespondPermission}
                   />
                 ),
               )}
@@ -2018,7 +2174,7 @@ export function AgentChatPane({
                 </button>
               </div>
               <div className="cag-prompt-footer-right">
-                <ContextMeter context={session?.context} compact={compact} />
+                {!isAcpModel ? <ContextMeter context={session?.context} compact={compact} /> : null}
                 {activeRun ? (
                   <Button
                     variant="danger-soft"
