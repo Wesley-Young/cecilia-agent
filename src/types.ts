@@ -98,11 +98,20 @@ export type AgentMessagePart =
   | { type: 'tool-call'; toolCall: AgentToolCallRecord }
   | { type: 'compaction'; id: string; beforeTokens: number; afterTokens: number };
 
+export interface AgentContextCost {
+  amount: number;
+  currency: string;
+}
+
 export interface AgentContextSnapshot {
   /** Current context occupancy in tokens (total prompt tokens including cached). */
   usedTokens: number;
-  /** Hardcoded auto-compaction threshold (258K). */
+  /** Context window capacity in tokens (258K compaction threshold for direct API providers, or ACP-reported `size`). */
   limitTokens: number;
+  /** Origin of this context snapshot (`'acp'` when reported via ACP `usage_update`, otherwise local/API). */
+  source?: 'local' | 'acp';
+  /** Optional cumulative session cost reported by ACP `usage_update`. */
+  cost?: AgentContextCost;
   /** True while compaction summary is currently being generated. */
   compacting?: boolean;
   /** Number of compactions performed in this session. */

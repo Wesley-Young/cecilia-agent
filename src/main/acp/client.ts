@@ -1,15 +1,17 @@
 import type { ExtensionLogger } from '@acidify/cecilia-plugin-sdk/main';
 
-import type {
-  AcpContentBlock,
-  AcpInitializeResult,
-  AcpMcpServer,
-  AcpPromptResult,
-  AcpRequestPermissionParams,
-  AcpRequestPermissionResult,
-  AcpSessionInfoResult,
-  AcpSessionListResult,
-  AcpSessionUpdateParams,
+import {
+  type AcpContentBlock,
+  type AcpContextUsageUpdate,
+  type AcpInitializeResult,
+  type AcpMcpServer,
+  type AcpPromptResult,
+  type AcpRequestPermissionParams,
+  type AcpRequestPermissionResult,
+  type AcpSessionInfoResult,
+  type AcpSessionListResult,
+  type AcpSessionUpdateParams,
+  extractContextUsageUpdate,
 } from './protocol.ts';
 import { resolveAcpBinary } from './resolve-binary.ts';
 
@@ -40,6 +42,7 @@ export interface AcpClientOptions {
   logger: ExtensionLogger;
   onExit?: (error?: Error) => void;
   onSessionInfoUpdate?: (sessionId: string, info: { title?: string; updatedAt?: string }) => void;
+  onUsageUpdate?: (sessionId: string, usage: AcpContextUsageUpdate) => void;
 }
 
 export type AcpUpdateListener = (params: AcpSessionUpdateParams) => void;
@@ -67,9 +70,11 @@ export class AcpClient {
     sessionId: string,
     info: { title?: string; updatedAt?: string },
   ) => void;
+  private readonly onUsageUpdateCallback?: (sessionId: string, usage: AcpContextUsageUpdate) => void;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly sessionUpdateListeners = new Map<string, AcpUpdateListener>();
   private readonly sessionPermissionHandlers = new Map<string, AcpPermissionHandler>();
+  private readonly latestUsageBySession = new Map<string, AcpContextUsageUpdate>();
   private nextId = 1;
   private stdoutBuf = '';
   private stderrTail = '';
@@ -80,6 +85,7 @@ export class AcpClient {
     this.logger = options.logger;
     this.onExitCallback = options.onExit;
     this.onSessionInfoUpdateCallback = options.onSessionInfoUpdate;
+    this.onUsageUpdateCallback = options.onUsageUpdate;
 
     const resolved = resolveAcpBinary(options.command);
     this.proc = spawn(resolved.command, options.args, {
@@ -163,6 +169,10 @@ export class AcpClient {
 
   get supportsAntigravitySystemPromptAppend(): boolean {
     return Boolean(this.initResult?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append);
+  }
+
+  getLatestUsage(sessionId: string): AcpContextUsageUpdate | undefined {
+    return this.latestUsageBySession.get(sessionId);
   }
 
   setSessionHandlers(
@@ -299,6 +309,17 @@ export class AcpClient {
             this.logger.warn('ACP session_info_update listener threw', error);
           }
         }
+        const usageUpdate = extractContextUsageUpdate(params.update);
+        if (usageUpdate && typeof params.sessionId === 'string' && params.sessionId) {
+          this.latestUsageBySession.set(params.sessionId, usageUpdate);
+          if (this.onUsageUpdateCallback) {
+            try {
+              this.onUsageUpdateCallback(params.sessionId, usageUpdate);
+            } catch (error) {
+              this.logger.warn('ACP usage_update listener threw', error);
+            }
+          }
+        }
         const listener = this.sessionUpdateListeners.get(params.sessionId);
         if (listener) {
           try {
@@ -365,6 +386,7 @@ export class AcpClient {
     this.pending.clear();
     this.sessionUpdateListeners.clear();
     this.sessionPermissionHandlers.clear();
+    this.latestUsageBySession.clear();
     this.onExitCallback?.(error);
   }
 
@@ -432,6 +454,7 @@ export class AcpClient {
   }
 
   async closeSession(sessionId: string): Promise<void> {
+    this.latestUsageBySession.delete(sessionId);
     if (!this.isAlive || !this.supportsCloseSession) return;
     await this.sendRequest('session/close', { sessionId }, { timeoutMs: 5_000 }).catch(() => undefined);
   }

@@ -420,6 +420,20 @@ function CompactionDivider({ beforeTokens, afterTokens }: { beforeTokens: number
 const CONTEXT_RING_RADIUS = 5;
 const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_RING_RADIUS;
 
+function formatContextCost(cost: { amount: number; currency: string }): string {
+  try {
+    const decimals = cost.amount > 0 && cost.amount < 0.01 ? 4 : 3;
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: cost.currency,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: decimals,
+    }).format(cost.amount);
+  } catch {
+    return `${cost.amount.toFixed(4)} ${cost.currency}`;
+  }
+}
+
 function ContextMeter({
   context,
   compact,
@@ -433,6 +447,8 @@ function ContextMeter({
   const limit = context?.limitTokens || CONTEXT_COMPACT_THRESHOLD;
   const compacting = Boolean(context?.compacting);
   const compactionCount = context?.compactionCount ?? 0;
+  const isAcpContext = context?.source === 'acp';
+  const cost = context?.cost;
 
   const ratio = limit > 0 ? Math.min(1, Math.max(0, used / limit)) : 0;
   const percent = Math.min(100, Math.round(ratio * 100));
@@ -448,10 +464,16 @@ function ContextMeter({
 
   const tooltipLines = [
     `上下文 ${used.toLocaleString('en-US')} / ${limit.toLocaleString('en-US')} tokens（${exactPercent}%）`,
-    `达 ${formatTokenCount(limit)} 自动压缩`,
   ];
-  if (compactionCount > 0) {
-    tooltipLines.push(`已压缩 ${compactionCount} 次`);
+  if (isAcpContext) {
+    if (cost) {
+      tooltipLines.push(`会话费用 ${formatContextCost(cost)}`);
+    }
+  } else {
+    tooltipLines.push(`达 ${formatTokenCount(limit)} 自动压缩`);
+    if (compactionCount > 0) {
+      tooltipLines.push(`已压缩 ${compactionCount} 次`);
+    }
   }
 
   return (
@@ -2473,7 +2495,7 @@ export function AgentChatPane({
                 </button>
               </div>
               <div className="cag-prompt-footer-right">
-                {!isAcpModel ? (
+                {!isAcpModel || session?.context?.source === 'acp' ? (
                   <ContextMeter
                     context={session?.context}
                     compact={compact}

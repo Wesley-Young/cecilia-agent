@@ -123,6 +123,20 @@ export interface AcpSessionListResult {
   nextCursor?: string;
 }
 
+export interface AcpUsageCost {
+  amount?: number;
+  currency?: string;
+}
+
+export interface AcpContextUsageUpdate {
+  used: number;
+  size: number;
+  cost?: {
+    amount: number;
+    currency: string;
+  };
+}
+
 export interface AcpSessionUpdateParams {
   sessionId: string;
   update: {
@@ -138,6 +152,9 @@ export interface AcpSessionUpdateParams {
     locations?: unknown;
     configOptions?: AcpConfigOption[];
     currentModeId?: string;
+    used?: number;
+    size?: number;
+    cost?: AcpUsageCost | null;
     _meta?: Record<string, unknown>;
   };
 }
@@ -500,4 +517,34 @@ export function extractUsageFromPromptResult(result: AcpPromptResult | undefined
   }
 
   return undefined;
+}
+
+/** Extracts context window utilization and optional cumulative cost from an ACP `usage_update` notification. */
+export function extractContextUsageUpdate(
+  update: AcpSessionUpdateParams['update'] | undefined,
+): AcpContextUsageUpdate | undefined {
+  if (!update || typeof update !== 'object' || update.sessionUpdate !== 'usage_update') {
+    return undefined;
+  }
+  const raw = update as Record<string, unknown>;
+  const used = readFiniteNumber(raw, 'used');
+  const size = readFiniteNumber(raw, 'size');
+  if (used === undefined || size === undefined || used < 0 || size <= 0) {
+    return undefined;
+  }
+
+  let cost: AcpContextUsageUpdate['cost'];
+  if (update.cost && typeof update.cost === 'object') {
+    const amount = readFiniteNumber(update.cost as Record<string, unknown>, 'amount');
+    const currency = typeof update.cost.currency === 'string' ? update.cost.currency.trim().toUpperCase() : '';
+    if (amount !== undefined && amount >= 0 && currency) {
+      cost = { amount, currency };
+    }
+  }
+
+  return {
+    used: Math.round(used),
+    size: Math.round(size),
+    ...(cost ? { cost } : {}),
+  };
 }
