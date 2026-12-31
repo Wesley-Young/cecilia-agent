@@ -149,6 +149,7 @@ export const TOOL_LABELS: Record<string, string> = {
   get_group_members: '查看群成员',
   expand_forward: '展开合并转发',
   inspect_image: '查看聊天图片',
+  read_chat_file: '读取聊天文件',
   web_search: '联网搜索',
   web_fetch: '读取网页',
 };

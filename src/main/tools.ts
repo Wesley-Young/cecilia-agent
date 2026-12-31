@@ -18,6 +18,9 @@ import { tool } from 'ai';
 import { z } from 'zod';
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_CHAT_FILE_MAX_CHARS = 16_000;
+const MAX_CHAT_FILE_MAX_CHARS = 32_000;
 const MAX_MESSAGES_PER_FETCH = 120;
 const MAX_FORWARD_MESSAGES_PER_FETCH = 100;
 const DEEPSEEK_WEB_SEARCH_URL = 'https://api.deepseek.com/v1/tools/search';
@@ -30,12 +33,198 @@ const MAX_WEB_FETCH_MAX_CHARS = 32_000;
 const sceneSchema = z.enum(['friend', 'group', 'dataline']);
 
 type MediaResourceKind = 'img' | 'mface';
-type ChatResourceKind = MediaResourceKind | 'fwd';
+type ChatResourceKind = MediaResourceKind | 'fwd' | 'file';
+
+interface ChatFileRef {
+  peer: Peer;
+  outgoing: boolean;
+  segment: Extract<Segment, { type: 'file' }>;
+}
 
 const FULL_MEDIA_REF_RE = /^(friend|group|dataline)-(\d+)-(img|mface)-(\d+)-(\d+)$/;
 const SHORT_MEDIA_REF_RE = /^(img|mface)-(\d+)-(\d+)$/;
 const FULL_FORWARD_REF_RE = /^(friend|group|dataline)-(\d+)-fwd-(\d+)-(\d+)$/;
 const SHORT_FORWARD_REF_RE = /^fwd-(\d+)-(\d+)$/;
+const FULL_FILE_REF_RE = /^(friend|group|dataline)-(\d+)-file-(\d+)-(\d+)$/;
+const SHORT_FILE_REF_RE = /^file-(\d+)-(\d+)$/;
+
+const KNOWN_TEXT_EXTENSIONS = new Set([
+  'txt',
+  'md',
+  'markdown',
+  'mdx',
+  'json',
+  'jsonc',
+  'jsonl',
+  'ndjson',
+  'yaml',
+  'yml',
+  'toml',
+  'ini',
+  'conf',
+  'cfg',
+  'env',
+  'properties',
+  'csv',
+  'tsv',
+  'xml',
+  'html',
+  'htm',
+  'css',
+  'scss',
+  'sass',
+  'less',
+  'svg',
+  'js',
+  'mjs',
+  'cjs',
+  'jsx',
+  'ts',
+  'mts',
+  'cts',
+  'tsx',
+  'vue',
+  'svelte',
+  'py',
+  'pyi',
+  'rb',
+  'php',
+  'go',
+  'rs',
+  'java',
+  'kt',
+  'kts',
+  'scala',
+  'c',
+  'h',
+  'cpp',
+  'cc',
+  'cxx',
+  'hpp',
+  'hh',
+  'cs',
+  'swift',
+  'dart',
+  'lua',
+  'r',
+  'pl',
+  'pm',
+  'sh',
+  'bash',
+  'zsh',
+  'fish',
+  'ps1',
+  'bat',
+  'cmd',
+  'sql',
+  'graphql',
+  'gql',
+  'proto',
+  'dockerfile',
+  'gitignore',
+  'gitattributes',
+  'editorconfig',
+  'log',
+  'diff',
+  'patch',
+  'tex',
+  'bib',
+  'rst',
+  'adoc',
+  'srt',
+  'vtt',
+  'ass',
+  'gradle',
+  'cmake',
+  'mk',
+  'makefile',
+  'lock',
+]);
+
+const KNOWN_TEXT_BASENAMES = new Set([
+  'readme',
+  'license',
+  'changelog',
+  'makefile',
+  'dockerfile',
+  'procfile',
+  'gemfile',
+  'rakefile',
+  'justfile',
+  'cmakelists.txt',
+]);
+
+const KNOWN_BINARY_EXTENSIONS = new Set([
+  'exe',
+  'dll',
+  'so',
+  'dylib',
+  'bin',
+  'wasm',
+  'o',
+  'a',
+  'class',
+  'jar',
+  'apk',
+  'ipa',
+  'dmg',
+  'pkg',
+  'msi',
+  'deb',
+  'rpm',
+  'iso',
+  'img',
+  'zip',
+  'rar',
+  '7z',
+  'tar',
+  'gz',
+  'tgz',
+  'bz2',
+  'xz',
+  'zst',
+  'pdf',
+  'doc',
+  'docx',
+  'xls',
+  'xlsx',
+  'ppt',
+  'pptx',
+  'odt',
+  'ods',
+  'odp',
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'webp',
+  'bmp',
+  'ico',
+  'tiff',
+  'avif',
+  'heic',
+  'psd',
+  'mp3',
+  'wav',
+  'flac',
+  'aac',
+  'ogg',
+  'm4a',
+  'opus',
+  'mp4',
+  'mov',
+  'avi',
+  'mkv',
+  'webm',
+  'flv',
+  'wmv',
+  'ttf',
+  'otf',
+  'woff',
+  'woff2',
+  'sqlite',
+  'db',
+]);
 
 function splitTimestamp(unixSeconds: number): { date: string; clock: string } {
   if (!unixSeconds || unixSeconds <= 0) return { date: '未知日期', clock: '' };
@@ -258,11 +447,13 @@ interface NestedRefCounter {
 
 interface FormatSegmentOptions {
   peer?: Peer;
+  outgoing?: boolean;
   seq?: number | null;
   messageId?: number;
   activePeer?: Peer;
   mediaRefs?: Map<string, ReadableMediaTarget>;
   forwardRefs?: Map<string, string>;
+  fileRefs?: Map<string, ChatFileRef>;
   /** Present when formatting segments inside an expanded forward bundle (no outer peer/seq). */
   nestedCounter?: NestedRefCounter;
   /** Message seqs already present in the current formatted batch (used to skip redundant reply previews). */
@@ -277,6 +468,7 @@ export function formatSegmentsForModel(segments: readonly Segment[], options: Fo
   let imgOrder = 0;
   let mfaceOrder = 0;
   let fwdOrder = 0;
+  let fileOrder = 0;
 
   for (const seg of segments) {
     switch (seg.type) {
@@ -381,9 +573,30 @@ export function formatSegmentsForModel(segments: readonly Segment[], options: Fo
       case 'video':
         parts.push(`[视频 ${seg.duration}s ${seg.width}x${seg.height}]`);
         break;
-      case 'file':
-        parts.push(`[文件 ${seg.name} (${formatFileSize(seg.size)})]`);
+      case 'file': {
+        if (options.inReplyPreview || !options.peer) {
+          parts.push(`[文件 ${seg.name} (${formatFileSize(seg.size)})]`);
+          break;
+        }
+        fileOrder += 1;
+        const built = buildResourceRef(
+          options.peer,
+          'file',
+          options.seq ?? null,
+          fileOrder,
+          options.activePeer,
+          options.messageId,
+        );
+        const refRecord: ChatFileRef = {
+          peer: options.peer,
+          outgoing: Boolean(options.outgoing),
+          segment: seg,
+        };
+        options.fileRefs?.set(built.displayRef, refRecord);
+        options.fileRefs?.set(built.fullRef, refRecord);
+        parts.push(`[文件 id=${built.displayRef} ${seg.name} (${formatFileSize(seg.size)})]`);
         break;
+      }
       case 'forward': {
         const previewText = seg.preview.length > 0 ? ` | ${seg.preview.slice(0, 4).join(' / ')}` : '';
         if (options.inReplyPreview || !seg.resId || (!options.peer && !options.nestedCounter)) {
@@ -591,6 +804,7 @@ function formatCompactMessageLines(
     activePeer: Peer | undefined;
     mediaRefs: Map<string, ReadableMediaTarget>;
     forwardRefs: Map<string, string>;
+    fileRefs: Map<string, ChatFileRef>;
     speakerLabels: ReadonlyMap<number, string>;
   },
 ): string[] {
@@ -622,11 +836,13 @@ function formatCompactMessageLines(
         ? '[消息已撤回]'
         : formatSegmentsForModel(msg.segments, {
             peer: msg.peer,
+            outgoing: msg.outgoing,
             seq: msg.seq,
             messageId: msg.id,
             activePeer: options.activePeer,
             mediaRefs: options.mediaRefs,
             forwardRefs: options.forwardRefs,
+            fileRefs: options.fileRefs,
             batchSeqs,
             speakerLabels: options.speakerLabels,
           });
@@ -647,6 +863,7 @@ function formatCompactSearchHits(
     activePeer: Peer | undefined;
     mediaRefs: Map<string, ReadableMediaTarget>;
     forwardRefs: Map<string, string>;
+    fileRefs: Map<string, ChatFileRef>;
     speakers: ResolvedBatchSpeakers;
     indexing: boolean;
     hasMore: boolean;
@@ -694,11 +911,13 @@ function formatCompactSearchHits(
       const content =
         formatSegmentsForModel(item.segments, {
           peer: item.peer,
+          outgoing: item.outgoing,
           seq: item.seq,
           messageId: item.id,
           activePeer: options.activePeer,
           mediaRefs: options.mediaRefs,
           forwardRefs: options.forwardRefs,
+          fileRefs: options.fileRefs,
           batchSeqs,
           speakerLabels: options.speakers.labels,
         }) || item.text;
@@ -871,6 +1090,171 @@ async function resolveMediaRefFromStore(
   return null;
 }
 
+async function resolveFileRefFromStore(
+  ctx: MainExtensionContext,
+  ref: string,
+  activePeer: Peer | undefined,
+  signal?: AbortSignal,
+): Promise<ChatFileRef | null> {
+  let peer: Peer;
+  let seq: number;
+  let order: number;
+
+  const fullMatch = FULL_FILE_REF_RE.exec(ref);
+  if (fullMatch) {
+    peer = { scene: fullMatch[1] as Scene, uin: Number(fullMatch[2]) };
+    seq = Number(fullMatch[3]);
+    order = Number(fullMatch[4]);
+  } else {
+    const shortMatch = SHORT_FILE_REF_RE.exec(ref);
+    if (!shortMatch || !activePeer) return null;
+    peer = activePeer;
+    seq = Number(shortMatch[1]);
+    order = Number(shortMatch[2]);
+  }
+
+  if (order <= 0 || seq <= 0) return null;
+
+  const page = await ctx.chat.getMessagesAround(peer, seq, { signal });
+  const targetMsg = page.messages.find((m) => m.seq === seq);
+  if (!targetMsg) return null;
+
+  let seen = 0;
+  for (const seg of targetMsg.segments) {
+    if (seg.type === 'file') {
+      seen += 1;
+      if (seen === order) {
+        return { peer, outgoing: targetMsg.outgoing, segment: seg };
+      }
+    }
+  }
+  return null;
+}
+
+function classifyChatFileName(fileName: string): 'text' | 'binary' | 'unknown' {
+  const base = fileName.split(/[\\/]/).pop()?.trim().toLowerCase() ?? '';
+  if (!base) return 'unknown';
+  if (KNOWN_TEXT_BASENAMES.has(base)) return 'text';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0 || dot === base.length - 1) return 'unknown';
+  const ext = base.slice(dot + 1);
+  if (KNOWN_BINARY_EXTENSIONS.has(ext)) return 'binary';
+  if (KNOWN_TEXT_EXTENSIONS.has(ext)) return 'text';
+  return 'unknown';
+}
+
+function isTextContentType(contentType: string | null): boolean {
+  if (!contentType) return false;
+  const lower = contentType.toLowerCase();
+  return (
+    lower.startsWith('text/') ||
+    lower.includes('json') ||
+    lower.includes('xml') ||
+    lower.includes('javascript') ||
+    lower.includes('typescript') ||
+    lower.includes('yaml') ||
+    lower.includes('csv') ||
+    lower.includes('svg')
+  );
+}
+
+function decodeTextBuffer(bytes: Uint8Array, strictBinaryCheck: boolean): string {
+  // Handle UTF-16 BOMs (common for Windows Notepad exports).
+  if (bytes.byteLength >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+  }
+
+  const sampleLen = Math.min(bytes.byteLength, 8192);
+  let suspicious = 0;
+  for (let i = 0; i < sampleLen; i += 1) {
+    const b = bytes[i];
+    if (b === 0) {
+      throw new Error('该文件包含二进制数据，不支持按文本读取。');
+    }
+    if (b < 9 || (b > 13 && b < 32 && b !== 27)) {
+      suspicious += 1;
+    }
+  }
+  if (strictBinaryCheck && sampleLen > 0 && suspicious / sampleLen > 0.05) {
+    throw new Error('该文件疑似二进制文件，不支持按文本读取。');
+  }
+
+  const sliced =
+    bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? bytes.subarray(3) : bytes;
+  return new TextDecoder('utf-8', { fatal: false }).decode(sliced);
+}
+
+async function fetchBoundedBytes(
+  ctx: MainExtensionContext,
+  rawUrl: string,
+  maxBytes: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ bytes: Uint8Array; contentType: string | null }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('无效的文件下载链接。');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('仅支持读取 http 或 https 文件链接。');
+  }
+
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
+  const response = await ctx.net.fetch(parsed.href, { method: 'GET', signal: combinedSignal });
+  if (!response.ok) {
+    throw new Error(`文件下载失败（HTTP ${response.status}）。`);
+  }
+
+  const contentType = response.headers.get('content-type');
+  const contentLength = Number(response.headers.get('content-length'));
+  if (!response.headers.has('content-encoding') && Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(`文件体积超过限制（最大支持 ${formatFileSize(maxBytes)}）。`);
+  }
+
+  if (!response.body) {
+    const buf = new Uint8Array(await response.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`文件体积超过限制（最大支持 ${formatFileSize(maxBytes)}）。`);
+    }
+    return { bytes: buf, contentType };
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`文件体积超过限制（最大支持 ${formatFileSize(maxBytes)}）。`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes: out, contentType };
+}
+
 function matchesKeyword(query: string | undefined, fields: readonly (string | number | undefined)[]): boolean {
   const q = query?.trim().toLowerCase();
   if (!q) return true;
@@ -891,6 +1275,7 @@ export interface CreateCeciliaToolsOptions {
 export interface CeciliaToolRuntime {
   readonly mediaRefs: Map<string, ReadableMediaTarget>;
   readonly forwardRefs: Map<string, string>;
+  readonly fileRefs: Map<string, ChatFileRef>;
   readonly nestedCounter: NestedRefCounter;
   readonly speakerRegistry: SpeakerRegistry;
   formatSelectedMessagesBlock(
@@ -978,12 +1363,14 @@ async function resolveSelectedMessages(
 export function createCeciliaToolRuntime(ctx: MainExtensionContext, activePeer?: Peer): CeciliaToolRuntime {
   const mediaRefs = new Map<string, ReadableMediaTarget>();
   const forwardRefs = new Map<string, string>();
+  const fileRefs = new Map<string, ChatFileRef>();
   const nestedCounter: NestedRefCounter = { img: 0, mface: 0, fwd: 0 };
   const speakerRegistry = new SpeakerRegistry(ctx.account.getSnapshot().self?.uin);
 
   return {
     mediaRefs,
     forwardRefs,
+    fileRefs,
     nestedCounter,
     speakerRegistry,
     async formatSelectedMessagesBlock(peer, peerTitle, messageIds, signal) {
@@ -1003,6 +1390,7 @@ export function createCeciliaToolRuntime(ctx: MainExtensionContext, activePeer?:
         activePeer,
         mediaRefs,
         forwardRefs,
+        fileRefs,
         speakerLabels: speakers.labels,
       });
 
@@ -1068,7 +1456,7 @@ export function createCeciliaReadOnlyTools(
   options: CreateCeciliaToolsOptions = {},
 ) {
   const runtime = options.runtime ?? createCeciliaToolRuntime(ctx, activePeer);
-  const { mediaRefs, forwardRefs, nestedCounter, speakerRegistry } = runtime;
+  const { mediaRefs, forwardRefs, fileRefs, nestedCounter, speakerRegistry } = runtime;
   const webToolsApiKey = options.webToolsApiKey?.trim() || undefined;
 
   return {
@@ -1181,6 +1569,7 @@ export function createCeciliaReadOnlyTools(
           activePeer,
           mediaRefs,
           forwardRefs,
+          fileRefs,
           speakerLabels: speakers.labels,
         });
 
@@ -1218,6 +1607,7 @@ export function createCeciliaReadOnlyTools(
           activePeer,
           mediaRefs,
           forwardRefs,
+          fileRefs,
           speakerLabels: speakers.labels,
         });
 
@@ -1297,6 +1687,7 @@ export function createCeciliaReadOnlyTools(
           activePeer,
           mediaRefs,
           forwardRefs,
+          fileRefs,
           speakers,
           indexing: page.indexing,
           hasMore: Boolean(page.nextCursor),
@@ -1525,6 +1916,73 @@ export function createCeciliaReadOnlyTools(
       }),
     }),
 
+    read_chat_file: tool({
+      description:
+        '读取聊天记录中分享的纯文本/代码/日志/配置/Markdown/JSON/CSV 等文本类文件内容（最大 2 MB，不支持二进制文件）。传入消息中标注的文件 id（如 file-123-1 或 group-10001-file-123-1），支持 offset 分段续读。',
+      inputSchema: z.object({
+        id: z.string().min(1).describe('消息中标注的文件资源 id，如 file-123-1 或 group-10001-file-123-1'),
+        offset: z.number().int().min(0).optional().describe('起始字符偏移量，默认 0，用于分段续读长文件'),
+        maxChars: z
+          .number()
+          .int()
+          .min(500)
+          .max(MAX_CHAT_FILE_MAX_CHARS)
+          .optional()
+          .describe(`单次最多返回的字符数，默认 ${DEFAULT_CHAT_FILE_MAX_CHARS}，最多 ${MAX_CHAT_FILE_MAX_CHARS}`),
+      }),
+      execute: async ({ id, offset = 0, maxChars = DEFAULT_CHAT_FILE_MAX_CHARS }, { abortSignal }) => {
+        const trimmedId = id.trim();
+        const fileRef =
+          fileRefs.get(trimmedId) ?? (await resolveFileRefFromStore(ctx, trimmedId, activePeer, abortSignal));
+        if (!fileRef) {
+          throw new Error(`未找到文件资源 ${trimmedId}，请确认 id 来自已读取的聊天记录。`);
+        }
+
+        const { segment } = fileRef;
+        const kind = classifyChatFileName(segment.name);
+        if (kind === 'binary') {
+          throw new Error(`文件「${segment.name}」为二进制格式，当前仅支持读取纯文本、代码、日志、配置等文本类文件。`);
+        }
+        if (segment.size > MAX_TEXT_FILE_BYTES) {
+          throw new Error(
+            `文件「${segment.name}」体积为 ${formatFileSize(segment.size)}，超出文本读取上限（${formatFileSize(MAX_TEXT_FILE_BYTES)}）。`,
+          );
+        }
+
+        const url = await ctx.media.resolveUrl(segment, {
+          peer: fileRef.peer,
+          outgoing: fileRef.outgoing,
+          signal: abortSignal,
+        });
+        if (!url) {
+          throw new Error(`无法获取文件「${segment.name}」的临时下载链接（文件可能已过期或需要在线状态）。`);
+        }
+
+        const { bytes, contentType } = await fetchBoundedBytes(ctx, url, MAX_TEXT_FILE_BYTES, 20_000, abortSignal);
+        const strictCheck = kind === 'unknown' && !isTextContentType(contentType);
+        const fullText = decodeTextBuffer(bytes, strictCheck);
+        const safeOffset = Math.min(offset, fullText.length);
+        const slice = fullText.slice(safeOffset, safeOffset + maxChars);
+        const endOffset = safeOffset + slice.length;
+        const hasMore = endOffset < fullText.length;
+
+        const header = `文件: ${segment.name} (${formatFileSize(bytes.byteLength)}) | 字符 ${safeOffset}-${endOffset}/${fullText.length}${
+          hasMore ? ` | hasMore=true nextOffset=${endOffset}` : ' | hasMore=false'
+        }`;
+
+        return {
+          id: trimmedId,
+          fileName: segment.name,
+          bytes: bytes.byteLength,
+          totalChars: fullText.length,
+          returnedChars: slice.length,
+          hasMore,
+          formatted: `${header}\n\n${slice || '(空文件)'}`,
+        };
+      },
+      toModelOutput: ({ output }) => ({ type: 'text', value: output.formatted }),
+    }),
+
     ...(webToolsApiKey
       ? {
           web_search: tool({
@@ -1667,6 +2125,8 @@ export function summarizeToolResult(toolName: string, output: unknown): string {
       return `展开 ${String(obj.id ?? '合并转发')} 的 ${String(obj.returned ?? 0)} / ${String(obj.total ?? 0)} 条消息`;
     case 'inspect_image':
       return `已读取${obj.id ? ` ${String(obj.id)}` : '图片'} (${String(obj.mimeType ?? 'image')})`;
+    case 'read_chat_file':
+      return `已读取 ${String(obj.fileName ?? '文件')} (${String(obj.returnedChars ?? 0)} 字)`;
     case 'web_search':
       return `搜索「${String(obj.query ?? '')}」命中 ${String(obj.count ?? 0)} 条`;
     case 'web_fetch': {
