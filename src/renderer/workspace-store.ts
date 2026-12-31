@@ -190,7 +190,7 @@ class AgentWorkspaceStore {
   private computeDirection(targetId: string): -1 | 0 | 1 {
     const prevId = this.snapshot.activeSession?.id;
     if (!prevId || prevId === targetId) return 0;
-    const ordered = [...this.snapshot.globalSessions.map((s) => s.id), ...this.snapshot.chatSessions.map((s) => s.id)];
+    const ordered = [...this.snapshot.chatSessions.map((s) => s.id), ...this.snapshot.globalSessions.map((s) => s.id)];
     const prevIndex = ordered.indexOf(prevId);
     const nextIndex = ordered.indexOf(targetId);
     if (prevIndex === -1 || nextIndex === -1 || prevIndex === nextIndex) return 0;

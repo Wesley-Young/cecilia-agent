@@ -1,6 +1,8 @@
+import { type Peer, peerKey } from '@acidify/cecilia-plugin-sdk/model';
 import { createSearchIndex, getCeciliaSdk, type RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
 import {
   AlertDialog,
+  Avatar,
   Button,
   ContextMenu,
   Dialog,
@@ -33,6 +35,10 @@ import { ModelPicker } from './ModelPicker.tsx';
 import { consumePendingPrompt, subscribePendingPrompts, useAgentState } from './state.ts';
 import { useWorkspaceStore, workspaceStore } from './workspace-store.ts';
 
+const DEFAULT_VISIBLE_GLOBAL = 5;
+const DEFAULT_VISIBLE_PEER_FOLDERS = 5;
+const DEFAULT_VISIBLE_PER_FOLDER = 3;
+
 const GLOBAL_STARTERS: readonly AgentChatStarter[] = [
   { label: '速览未读消息', prompt: '看看现在有哪些未读会话，挑值得关注的群聊和私聊速览一下重点。' },
   { label: '翻找最近链接', prompt: '搜一下最近聊天里大家分享过的链接，按话题或时间列个清单并加上跳转链接。' },
@@ -47,17 +53,58 @@ const CHAT_STARTERS: readonly AgentChatStarter[] = [
 
 interface IndicatorState {
   top: number;
+  left: number;
+  width: number;
   height: number;
   animate: boolean;
 }
 
-function formatRelativeTime(timestampMs: number): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
-  if (diffSec < 60) return '刚刚';
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
-  const d = new Date(timestampMs);
-  return `${d.getMonth() + 1}/${d.getDate()}`;
+interface CopilotPeerFolder {
+  key: string;
+  peer?: Peer;
+  title: string;
+  avatarSrc?: string;
+  latestUpdatedAt: number;
+  sessions: AgentSessionSummary[];
+}
+
+function peerAvatarUrl(peer: Peer | undefined): string | undefined {
+  if (!peer) return undefined;
+  if (peer.scene === 'group') return `/avatars/group/${peer.uin}/100`;
+  if (peer.scene === 'friend') return `/avatars/friend/${peer.uin}/100`;
+  return undefined;
+}
+
+function groupChatSessionsByPeer(sessions: readonly AgentSessionSummary[]): CopilotPeerFolder[] {
+  const byKey = new Map<string, CopilotPeerFolder>();
+  for (const item of sessions) {
+    const key = item.peer ? peerKey(item.peer) : 'unknown';
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.sessions.push(item);
+      if (item.updatedAt > existing.latestUpdatedAt) {
+        existing.latestUpdatedAt = item.updatedAt;
+      }
+      if (!existing.title && item.peerTitle) {
+        existing.title = item.peerTitle;
+      }
+    } else {
+      byKey.set(key, {
+        key,
+        peer: item.peer,
+        title: item.peerTitle?.trim() || (item.peer ? String(item.peer.uin) : '未知会话'),
+        avatarSrc: peerAvatarUrl(item.peer),
+        latestUpdatedAt: item.updatedAt,
+        sessions: [item],
+      });
+    }
+  }
+  const folders = Array.from(byKey.values());
+  for (const folder of folders) {
+    folder.sessions.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+  folders.sort((a, b) => b.latestUpdatedAt - a.latestUpdatedAt);
+  return folders;
 }
 
 function exportSessionToFile(session: AgentSession): void {
@@ -80,6 +127,7 @@ function SessionRow({
   item,
   active,
   running,
+  nested = false,
   rowRef,
   onSelect,
   onDelete,
@@ -88,18 +136,23 @@ function SessionRow({
   item: AgentSessionSummary;
   active: boolean;
   running: boolean;
+  nested?: boolean;
   rowRef: (el: HTMLDivElement | null) => void;
   onSelect: () => void;
   onDelete: () => void;
   onContextMenu: (event: MouseEvent<HTMLDivElement>) => void;
 }) {
-  const showPeerSubtitle = Boolean(item.scope === 'chat' && item.peerTitle && item.peerTitle !== item.title);
   return (
     <div
       ref={rowRef}
-      className={
-        active ? 'cag-session-item cag-session-item-active cag-press-scale' : 'cag-session-item cag-press-scale'
-      }
+      className={[
+        'cag-session-item',
+        'cag-press-scale',
+        active ? 'cag-session-item-active' : '',
+        nested ? 'cag-session-item-nested' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
       onContextMenu={onContextMenu}
     >
       <button type="button" className="cag-session-select" onClick={onSelect}>
@@ -110,13 +163,9 @@ function SessionRow({
         ) : (
           <MessageSquare size={14} className="cag-session-icon" />
         )}
-        <div className="cag-session-text">
-          <div className="cag-session-name">{item.title}</div>
-          <div className="cag-session-sub">
-            {showPeerSubtitle ? <span className="cag-session-peer">{item.peerTitle}</span> : null}
-            <span className="cag-session-time">{formatRelativeTime(item.updatedAt)}</span>
-          </div>
-        </div>
+        <span className="cag-session-name" title={item.title}>
+          {item.title}
+        </span>
       </button>
       <button type="button" className="cag-session-delete" aria-label={`删除 ${item.title}`} onClick={onDelete}>
         <Trash2 size={13} />
@@ -137,8 +186,14 @@ export function NavWorkspaceSidebar() {
     at: PluginContextMenuPosition;
   } | null>(null);
   const [chatSectionOpen, setChatSectionOpen] = useState(true);
+  const [globalSectionOpen, setGlobalSectionOpen] = useState(true);
+  const [chatFoldersExpanded, setChatFoldersExpanded] = useState(false);
+  const [globalExpanded, setGlobalExpanded] = useState(false);
+  const [folderOpenOverrides, setFolderOpenOverrides] = useState<Record<string, boolean>>({});
+  const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
 
   const listRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [indicator, setIndicator] = useState<IndicatorState | undefined>();
 
@@ -173,43 +228,114 @@ export function NavWorkspaceSidebar() {
     () => (trimmedQuery ? chatMatcher.search(trimmedQuery) : chatSessions),
     [trimmedQuery, chatMatcher, chatSessions],
   );
-
-  const effectiveChatOpen = trimmedQuery ? true : chatSectionOpen;
+  const peerFolders = useMemo(() => groupChatSessionsByPeer(filteredChatSessions), [filteredChatSessions]);
 
   const activeId = activeSession?.id;
+  const activeGlobalIndex = activeId ? filteredGlobalSessions.findIndex((item) => item.id === activeId) : -1;
+  const activeFolderIndex = activeId
+    ? peerFolders.findIndex((folder) => folder.sessions.some((item) => item.id === activeId))
+    : -1;
+
+  const effectiveChatOpen = trimmedQuery ? true : chatSectionOpen;
+  const effectiveGlobalOpen = trimmedQuery ? true : globalSectionOpen;
+  const effectiveChatFoldersExpanded =
+    Boolean(trimmedQuery) || chatFoldersExpanded || activeFolderIndex >= DEFAULT_VISIBLE_PEER_FOLDERS;
+  const effectiveGlobalExpanded =
+    Boolean(trimmedQuery) || globalExpanded || activeGlobalIndex >= DEFAULT_VISIBLE_GLOBAL;
+
+  const visibleFolders = effectiveChatFoldersExpanded
+    ? peerFolders
+    : peerFolders.slice(0, DEFAULT_VISIBLE_PEER_FOLDERS);
+  const visibleGlobalSessions = effectiveGlobalExpanded
+    ? filteredGlobalSessions
+    : filteredGlobalSessions.slice(0, DEFAULT_VISIBLE_GLOBAL);
+
+  const hiddenFolderCount = Math.max(0, peerFolders.length - visibleFolders.length);
+  const hiddenGlobalCount = Math.max(0, filteredGlobalSessions.length - visibleGlobalSessions.length);
+
+  const isFolderOpen = (folder: CopilotPeerFolder) => {
+    if (trimmedQuery) return true;
+    const override = folderOpenOverrides[folder.key];
+    if (override !== undefined) return override;
+    return Boolean(activeId && folder.sessions.some((item) => item.id === activeId));
+  };
+  const isFolderExpanded = (folder: CopilotPeerFolder) => {
+    if (trimmedQuery || expandedFolders[folder.key]) return true;
+    if (!activeId) return false;
+    return folder.sessions.findIndex((item) => item.id === activeId) >= DEFAULT_VISIBLE_PER_FOLDER;
+  };
+
+  const visibleFolderIds: string[] = [];
+  let activeVisibleInCopilot = false;
+  if (effectiveChatOpen) {
+    for (const folder of visibleFolders) {
+      const open = isFolderOpen(folder);
+      const expanded = isFolderExpanded(folder);
+      const shown = expanded ? folder.sessions : folder.sessions.slice(0, DEFAULT_VISIBLE_PER_FOLDER);
+      visibleFolderIds.push(`${folder.key}:${open ? '1' : '0'}:${shown.map((s) => s.id).join(',')}`);
+      if (open && activeId && shown.some((s) => s.id === activeId)) {
+        activeVisibleInCopilot = true;
+      }
+    }
+  }
+
   const isActiveVisible = Boolean(
     activeId &&
-      (filteredGlobalSessions.some((item) => item.id === activeId) ||
-        (effectiveChatOpen && filteredChatSessions.some((item) => item.id === activeId))),
+      (activeVisibleInCopilot || (effectiveGlobalOpen && visibleGlobalSessions.some((item) => item.id === activeId))),
   );
-  const layoutSignature = `${filteredGlobalSessions.map((s) => s.id).join(',')}|${filteredChatSessions.map((s) => s.id).join(',')}|${effectiveChatOpen}`;
+  const layoutSignature = [
+    effectiveChatOpen,
+    effectiveChatFoldersExpanded,
+    visibleFolderIds.join(';'),
+    effectiveGlobalOpen,
+    effectiveGlobalExpanded,
+    visibleGlobalSessions.map((s) => s.id).join(','),
+  ].join('|');
 
   // Measure active row position relative to `.cag-session-list` to slide the spring selection pill like Cecilia's sidebar.
   useLayoutEffect(() => {
     void layoutSignature;
-    if (!activeId || !isActiveVisible) {
-      setIndicator(undefined);
-      return;
-    }
-    const listEl = listRef.current;
-    const rowEl = rowRefs.current[activeId];
-    if (!listEl || !rowEl) {
-      setIndicator(undefined);
-      return;
-    }
-    const listRect = listEl.getBoundingClientRect();
-    const rowRect = rowEl.getBoundingClientRect();
-    const top = Math.round(rowRect.top - listRect.top + listEl.scrollTop);
-    const height = Math.round(rowRect.height);
-    if (height <= 0) {
-      setIndicator(undefined);
-      return;
-    }
-    setIndicator((prev) => ({
-      top,
-      height,
-      animate: prev !== undefined,
-    }));
+    const measure = () => {
+      if (!activeId || !isActiveVisible) {
+        setIndicator(undefined);
+        return;
+      }
+      const listEl = listRef.current;
+      const rowEl = rowRefs.current[activeId];
+      if (!listEl || !rowEl) {
+        setIndicator(undefined);
+        return;
+      }
+      const listRect = listEl.getBoundingClientRect();
+      const rowRect = rowEl.getBoundingClientRect();
+      const top = Math.round(rowRect.top - listRect.top + listEl.scrollTop);
+      const left = Math.round(rowRect.left - listRect.left);
+      const width = Math.round(rowRect.width);
+      const height = Math.round(rowRect.height);
+      if (height <= 0 || width <= 0) {
+        setIndicator(undefined);
+        return;
+      }
+      setIndicator((prev) => {
+        if (prev && prev.top === top && prev.left === left && prev.width === width && prev.height === height) {
+          return prev;
+        }
+        return {
+          top,
+          left,
+          width,
+          height,
+          animate: prev !== undefined,
+        };
+      });
+    };
+
+    measure();
+    const contentEl = contentRef.current;
+    if (!contentEl || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(contentEl);
+    return () => observer.disconnect();
   }, [activeId, isActiveVisible, layoutSignature]);
 
   const confirmDelete = async () => {
@@ -302,51 +428,47 @@ export function NavWorkspaceSidebar() {
   }
 
   const onEmptyGlobalSession = activeSession?.scope === 'global' && activeSession.messages.length === 0;
-  const hasAnySessions = globalSessions.length > 0 || chatSessions.length > 0;
   const noSearchMatches =
     Boolean(trimmedQuery) && filteredGlobalSessions.length === 0 && filteredChatSessions.length === 0;
 
   return (
     <div className="cag-nav-sidebar">
-      <div className="cag-nav-sidebar-head">
-        <span className="cag-nav-sidebar-title">对话</span>
-        <Button
-          variant="ghost"
-          size="sm"
-          isIconOnly
-          isDisabled={onEmptyGlobalSession}
-          aria-label="新建对话"
-          onPress={() => void workspaceStore.createNewSession()}
-        >
-          <Plus size={15} />
-        </Button>
-      </div>
-
-      {hasAnySessions ? (
-        <div className="cag-sidebar-search-wrap">
-          <div className="cag-sidebar-search">
-            <Search size={13} className="cag-sidebar-search-icon" aria-hidden="true" />
-            <input
-              type="text"
-              className="cag-sidebar-search-input"
-              value={searchQuery}
-              placeholder="搜索对话"
-              aria-label="搜索对话"
-              onChange={(event) => setSearchQuery(event.target.value)}
-            />
-            {searchQuery ? (
-              <button
-                type="button"
-                className="cag-sidebar-search-clear"
-                aria-label="清除搜索"
-                onClick={() => setSearchQuery('')}
-              >
-                <X size={12} />
-              </button>
-            ) : null}
-          </div>
+      <div className="cag-sidebar-toolbar">
+        <div className="cag-sidebar-search">
+          <Search size={13} className="cag-sidebar-search-icon" aria-hidden="true" />
+          <input
+            type="text"
+            className="cag-sidebar-search-input"
+            value={searchQuery}
+            placeholder="搜索对话"
+            aria-label="搜索对话"
+            onChange={(event) => setSearchQuery(event.target.value)}
+          />
+          {searchQuery ? (
+            <button
+              type="button"
+              className="cag-sidebar-search-clear"
+              aria-label="清除搜索"
+              onClick={() => setSearchQuery('')}
+            >
+              <X size={12} />
+            </button>
+          ) : null}
         </div>
-      ) : null}
+        <Tooltip content="新建对话" placement="bottom">
+          <Button
+            variant="ghost"
+            size="sm"
+            isIconOnly
+            isDisabled={onEmptyGlobalSession}
+            aria-label="新建对话"
+            className="cag-sidebar-new-btn"
+            onPress={() => void workspaceStore.createNewSession()}
+          >
+            <Plus size={15} />
+          </Button>
+        </Tooltip>
+      </div>
 
       <div ref={listRef} className="cag-session-list">
         {indicator ? (
@@ -355,7 +477,11 @@ export function NavWorkspaceSidebar() {
             className={
               indicator.animate ? 'cag-sidebar-indicator cag-sidebar-indicator-animate' : 'cag-sidebar-indicator'
             }
-            style={{ translate: `0 ${indicator.top}px`, height: `${indicator.height}px` }}
+            style={{
+              translate: `${indicator.left}px ${indicator.top}px`,
+              width: `${indicator.width}px`,
+              height: `${indicator.height}px`,
+            }}
           />
         ) : null}
 
@@ -366,29 +492,8 @@ export function NavWorkspaceSidebar() {
         ) : noSearchMatches ? (
           <div className="cag-sidebar-empty">无匹配对话</div>
         ) : (
-          <>
-            {filteredGlobalSessions.length === 0 ? (
-              trimmedQuery ? null : (
-                <div className="cag-sidebar-empty">暂无对话</div>
-              )
-            ) : (
-              filteredGlobalSessions.map((item) => (
-                <SessionRow
-                  key={item.id}
-                  item={item}
-                  active={activeId === item.id}
-                  running={runningSessionIds.has(item.id)}
-                  rowRef={(el) => {
-                    rowRefs.current[item.id] = el;
-                  }}
-                  onSelect={() => void workspaceStore.selectSession(item.id)}
-                  onDelete={() => setDeleteTarget(item)}
-                  onContextMenu={(event) => openSessionContextMenu(item, event)}
-                />
-              ))
-            )}
-
-            {filteredChatSessions.length > 0 ? (
+          <div ref={contentRef} className="cag-sidebar-sections">
+            {peerFolders.length > 0 ? (
               <div className="cag-sidebar-group">
                 <button
                   type="button"
@@ -400,7 +505,8 @@ export function NavWorkspaceSidebar() {
                     size={12}
                     className={effectiveChatOpen ? 'cag-chevron cag-chevron-open' : 'cag-chevron'}
                   />
-                  <span>Copilot</span>
+                  <span className="cag-sidebar-group-label">Copilot</span>
+                  <span className="cag-sidebar-group-count">{filteredChatSessions.length}</span>
                 </button>
                 <div
                   className={effectiveChatOpen ? 'cag-collapse cag-collapse-open' : 'cag-collapse'}
@@ -408,7 +514,149 @@ export function NavWorkspaceSidebar() {
                 >
                   <div className="cag-collapse-inner">
                     <div className="cag-sidebar-group-list">
-                      {filteredChatSessions.map((item) => (
+                      {visibleFolders.map((folder) => {
+                        const folderOpen = isFolderOpen(folder);
+                        const folderExpanded = isFolderExpanded(folder);
+                        const shownSessions = folderExpanded
+                          ? folder.sessions
+                          : folder.sessions.slice(0, DEFAULT_VISIBLE_PER_FOLDER);
+                        const hiddenInFolder = Math.max(0, folder.sessions.length - shownSessions.length);
+                        const activeInFolderIndex = activeId
+                          ? folder.sessions.findIndex((item) => item.id === activeId)
+                          : -1;
+                        const folderHasRunning = folder.sessions.some((item) => runningSessionIds.has(item.id));
+
+                        return (
+                          <div key={folder.key} className="cag-sidebar-folder">
+                            <button
+                              type="button"
+                              className="cag-sidebar-folder-toggle"
+                              aria-expanded={folderOpen}
+                              onClick={() =>
+                                setFolderOpenOverrides((prev) => ({
+                                  ...prev,
+                                  [folder.key]: !folderOpen,
+                                }))
+                              }
+                            >
+                              <ChevronRight
+                                size={12}
+                                className={folderOpen ? 'cag-chevron cag-chevron-open' : 'cag-chevron'}
+                              />
+                              {folder.avatarSrc ? (
+                                <Avatar
+                                  src={folder.avatarSrc}
+                                  name={folder.title}
+                                  size="sm"
+                                  className="cag-sidebar-folder-avatar"
+                                />
+                              ) : (
+                                <MessagesSquare size={13} className="cag-sidebar-folder-icon" aria-hidden="true" />
+                              )}
+                              <span className="cag-sidebar-folder-name" title={folder.title}>
+                                {folder.title}
+                              </span>
+                              {!folderOpen && folderHasRunning ? (
+                                <Spinner size="sm" className="cag-sidebar-folder-spinner" />
+                              ) : null}
+                            </button>
+                            <div
+                              className={folderOpen ? 'cag-collapse cag-collapse-open' : 'cag-collapse'}
+                              aria-hidden={!folderOpen}
+                            >
+                              <div className="cag-collapse-inner">
+                                <div className="cag-sidebar-folder-list">
+                                  {shownSessions.map((item) => (
+                                    <SessionRow
+                                      key={item.id}
+                                      item={item}
+                                      active={activeId === item.id}
+                                      running={runningSessionIds.has(item.id)}
+                                      nested
+                                      rowRef={(el) => {
+                                        rowRefs.current[item.id] = el;
+                                      }}
+                                      onSelect={() => void workspaceStore.selectSession(item.id)}
+                                      onDelete={() => setDeleteTarget(item)}
+                                      onContextMenu={(event) => openSessionContextMenu(item, event)}
+                                    />
+                                  ))}
+                                  {!trimmedQuery && folder.sessions.length > DEFAULT_VISIBLE_PER_FOLDER ? (
+                                    hiddenInFolder > 0 ? (
+                                      <button
+                                        type="button"
+                                        className="cag-sidebar-more-btn"
+                                        onClick={() => setExpandedFolders((prev) => ({ ...prev, [folder.key]: true }))}
+                                      >
+                                        展开其余 {hiddenInFolder} 条
+                                      </button>
+                                    ) : activeInFolderIndex < DEFAULT_VISIBLE_PER_FOLDER ? (
+                                      <button
+                                        type="button"
+                                        className="cag-sidebar-more-btn"
+                                        onClick={() => setExpandedFolders((prev) => ({ ...prev, [folder.key]: false }))}
+                                      >
+                                        收起
+                                      </button>
+                                    ) : null
+                                  ) : null}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {!trimmedQuery && peerFolders.length > DEFAULT_VISIBLE_PEER_FOLDERS ? (
+                        hiddenFolderCount > 0 ? (
+                          <button
+                            type="button"
+                            className="cag-sidebar-more-btn"
+                            onClick={() => setChatFoldersExpanded(true)}
+                          >
+                            展开其余 {hiddenFolderCount} 个会话
+                          </button>
+                        ) : activeFolderIndex < DEFAULT_VISIBLE_PEER_FOLDERS ? (
+                          <button
+                            type="button"
+                            className="cag-sidebar-more-btn"
+                            onClick={() => setChatFoldersExpanded(false)}
+                          >
+                            收起
+                          </button>
+                        ) : null
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            {filteredGlobalSessions.length === 0 ? (
+              trimmedQuery || peerFolders.length > 0 ? null : (
+                <div className="cag-sidebar-empty">暂无对话</div>
+              )
+            ) : (
+              <div className="cag-sidebar-group">
+                <button
+                  type="button"
+                  className="cag-sidebar-group-toggle"
+                  aria-expanded={effectiveGlobalOpen}
+                  onClick={() => setGlobalSectionOpen((v) => !v)}
+                >
+                  <ChevronRight
+                    size={12}
+                    className={effectiveGlobalOpen ? 'cag-chevron cag-chevron-open' : 'cag-chevron'}
+                  />
+                  <span className="cag-sidebar-group-label">Agent</span>
+                  <span className="cag-sidebar-group-count">{filteredGlobalSessions.length}</span>
+                </button>
+                <div
+                  className={effectiveGlobalOpen ? 'cag-collapse cag-collapse-open' : 'cag-collapse'}
+                  aria-hidden={!effectiveGlobalOpen}
+                >
+                  <div className="cag-collapse-inner">
+                    <div className="cag-sidebar-group-list">
+                      {visibleGlobalSessions.map((item) => (
                         <SessionRow
                           key={item.id}
                           item={item}
@@ -422,12 +670,31 @@ export function NavWorkspaceSidebar() {
                           onContextMenu={(event) => openSessionContextMenu(item, event)}
                         />
                       ))}
+                      {!trimmedQuery && filteredGlobalSessions.length > DEFAULT_VISIBLE_GLOBAL ? (
+                        hiddenGlobalCount > 0 ? (
+                          <button
+                            type="button"
+                            className="cag-sidebar-more-btn"
+                            onClick={() => setGlobalExpanded(true)}
+                          >
+                            展开其余 {hiddenGlobalCount} 条
+                          </button>
+                        ) : activeGlobalIndex < DEFAULT_VISIBLE_GLOBAL ? (
+                          <button
+                            type="button"
+                            className="cag-sidebar-more-btn"
+                            onClick={() => setGlobalExpanded(false)}
+                          >
+                            收起
+                          </button>
+                        ) : null
+                      ) : null}
                     </div>
                   </div>
                 </div>
               </div>
-            ) : null}
-          </>
+            )}
+          </div>
         )}
       </div>
 
@@ -565,10 +832,6 @@ export function NavWorkspaceMain({ ctx }: { ctx: RendererExtensionContext }) {
               </Button>
             </Tooltip>
           ) : null}
-          <ModelPicker
-            state={state}
-            onSelect={(providerId, modelId) => workspaceStore.setGlobalModel(providerId, modelId)}
-          />
         </div>
       </header>
 
@@ -584,6 +847,13 @@ export function NavWorkspaceMain({ ctx }: { ctx: RendererExtensionContext }) {
         onSessionChange={workspaceStore.updateActiveSession}
         externalTrigger={externalTrigger}
         onExternalTriggerConsumed={() => workspaceStore.clearExternalTrigger()}
+        composerActions={
+          <ModelPicker
+            state={state}
+            placement="top end"
+            onSelect={(providerId, modelId) => workspaceStore.setGlobalModel(providerId, modelId)}
+          />
+        }
       />
     </section>
   );
