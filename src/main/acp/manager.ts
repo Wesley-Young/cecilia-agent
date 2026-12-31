@@ -45,17 +45,27 @@ function resolveMcpBridgeScriptPath(): string | null {
   return null;
 }
 
+export interface AcpManagerOptions {
+  onSessionInfoUpdate?: (
+    providerId: string,
+    remoteSessionId: string,
+    info: { title?: string; updatedAt?: string },
+  ) => void;
+}
+
 /**
  * Manages pooled ACP subprocesses, the shared loopback Cecilia MCP server, and isolated workspaces.
  */
 export class AcpManager {
   private readonly ctx: MainExtensionContext;
+  private readonly onSessionInfoUpdate?: AcpManagerOptions['onSessionInfoUpdate'];
   readonly mcpServer: CeciliaMcpServer;
   private readonly pool = new Map<string, PooledClientEntry>();
   private readonly connecting = new Map<string, Promise<PooledClientEntry>>();
 
-  constructor(ctx: MainExtensionContext) {
+  constructor(ctx: MainExtensionContext, options: AcpManagerOptions = {}) {
     this.ctx = ctx;
+    this.onSessionInfoUpdate = options.onSessionInfoUpdate;
     this.mcpServer = new CeciliaMcpServer(ctx);
   }
 
@@ -136,6 +146,9 @@ export class AcpManager {
           command: acp.command,
           args: acp.args,
           logger: this.ctx.logger,
+          onSessionInfoUpdate: (remoteSessionId, info) => {
+            this.onSessionInfoUpdate?.(provider.id, remoteSessionId, info);
+          },
           onExit: () => {
             const current = this.pool.get(provider.id);
             if (current && current.client === client) {
@@ -213,6 +226,18 @@ export class AcpManager {
     const entry = this.pool.get(providerId);
     if (!entry?.client.isAlive) return;
     await entry.client.closeSession(remoteSessionId);
+  }
+
+  async lookupRemoteSessionTitle(providerId: string, remoteSessionId: string, cwd?: string): Promise<string | null> {
+    const entry = this.pool.get(providerId);
+    if (!entry?.client.isAlive || !entry.client.supportsListSessions) return null;
+    try {
+      const result = await entry.client.listSessions(cwd ? { cwd } : undefined);
+      const matched = result.sessions?.find((item) => item.sessionId === remoteSessionId);
+      return typeof matched?.title === 'string' ? matched.title : null;
+    } catch {
+      return null;
+    }
   }
 
   async probeProvider(acp: AcpProviderConfig, signal?: AbortSignal): Promise<FetchModelsOutput> {

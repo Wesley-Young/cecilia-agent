@@ -79,6 +79,7 @@ async function copySessionAsMarkdown(session: AgentSession): Promise<void> {
 function SessionRow({
   item,
   active,
+  running,
   rowRef,
   onSelect,
   onDelete,
@@ -86,6 +87,7 @@ function SessionRow({
 }: {
   item: AgentSessionSummary;
   active: boolean;
+  running: boolean;
   rowRef: (el: HTMLDivElement | null) => void;
   onSelect: () => void;
   onDelete: () => void;
@@ -101,7 +103,9 @@ function SessionRow({
       onContextMenu={onContextMenu}
     >
       <button type="button" className="cag-session-select" onClick={onSelect}>
-        {item.scope === 'chat' ? (
+        {running ? (
+          <Spinner size="sm" className="cag-session-spinner" />
+        ) : item.scope === 'chat' ? (
           <MessagesSquare size={14} className="cag-session-icon" />
         ) : (
           <MessageSquare size={14} className="cag-session-icon" />
@@ -122,7 +126,7 @@ function SessionRow({
 }
 
 export function NavWorkspaceSidebar() {
-  const { globalSessions, chatSessions, activeSession, loadingList } = useWorkspaceStore();
+  const { globalSessions, chatSessions, runningSessionIds, activeSession, loadingList } = useWorkspaceStore();
   const [searchQuery, setSearchQuery] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<AgentSessionSummary | null>(null);
   const [renameTarget, setRenameTarget] = useState<AgentSessionSummary | null>(null);
@@ -373,6 +377,7 @@ export function NavWorkspaceSidebar() {
                   key={item.id}
                   item={item}
                   active={activeId === item.id}
+                  running={runningSessionIds.has(item.id)}
                   rowRef={(el) => {
                     rowRefs.current[item.id] = el;
                   }}
@@ -408,6 +413,7 @@ export function NavWorkspaceSidebar() {
                           key={item.id}
                           item={item}
                           active={activeId === item.id}
+                          running={runningSessionIds.has(item.id)}
                           rowRef={(el) => {
                             rowRefs.current[item.id] = el;
                           }}

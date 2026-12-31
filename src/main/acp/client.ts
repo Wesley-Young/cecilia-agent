@@ -8,6 +8,7 @@ import type {
   AcpRequestPermissionParams,
   AcpRequestPermissionResult,
   AcpSessionInfoResult,
+  AcpSessionListResult,
   AcpSessionUpdateParams,
 } from './protocol.ts';
 import { resolveAcpBinary } from './resolve-binary.ts';
@@ -38,6 +39,7 @@ export interface AcpClientOptions {
   args: string[];
   logger: ExtensionLogger;
   onExit?: (error?: Error) => void;
+  onSessionInfoUpdate?: (sessionId: string, info: { title?: string; updatedAt?: string }) => void;
 }
 
 export type AcpUpdateListener = (params: AcpSessionUpdateParams) => void;
@@ -61,6 +63,10 @@ export class AcpClient {
   private readonly proc: ChildProcessWithoutNullStreams;
   private readonly logger: ExtensionLogger;
   private readonly onExitCallback?: (error?: Error) => void;
+  private readonly onSessionInfoUpdateCallback?: (
+    sessionId: string,
+    info: { title?: string; updatedAt?: string },
+  ) => void;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly sessionUpdateListeners = new Map<string, AcpUpdateListener>();
   private readonly sessionPermissionHandlers = new Map<string, AcpPermissionHandler>();
@@ -73,6 +79,7 @@ export class AcpClient {
   constructor(options: AcpClientOptions) {
     this.logger = options.logger;
     this.onExitCallback = options.onExit;
+    this.onSessionInfoUpdateCallback = options.onSessionInfoUpdate;
 
     const resolved = resolveAcpBinary(options.command);
     this.proc = spawn(resolved.command, options.args, {
@@ -148,6 +155,10 @@ export class AcpClient {
 
   get supportsCloseSession(): boolean {
     return Boolean(this.initResult?.agentCapabilities?.sessionCapabilities?.close);
+  }
+
+  get supportsListSessions(): boolean {
+    return Boolean(this.initResult?.agentCapabilities?.sessionCapabilities?.list);
   }
 
   get supportsAntigravitySystemPromptAppend(): boolean {
@@ -278,6 +289,16 @@ export class AcpClient {
     if (msg.method && msg.id === undefined) {
       if (msg.method === 'session/update' && msg.params && typeof msg.params === 'object') {
         const params = msg.params as AcpSessionUpdateParams;
+        if (params.update?.sessionUpdate === 'session_info_update' && this.onSessionInfoUpdateCallback) {
+          try {
+            this.onSessionInfoUpdateCallback(params.sessionId, {
+              title: typeof params.update.title === 'string' ? params.update.title : undefined,
+              updatedAt: typeof params.update.updatedAt === 'string' ? params.update.updatedAt : undefined,
+            });
+          } catch (error) {
+            this.logger.warn('ACP session_info_update listener threw', error);
+          }
+        }
         const listener = this.sessionUpdateListeners.get(params.sessionId);
         if (listener) {
           try {
@@ -413,6 +434,17 @@ export class AcpClient {
   async closeSession(sessionId: string): Promise<void> {
     if (!this.isAlive || !this.supportsCloseSession) return;
     await this.sendRequest('session/close', { sessionId }, { timeoutMs: 5_000 }).catch(() => undefined);
+  }
+
+  async listSessions(params?: { cwd?: string }, signal?: AbortSignal): Promise<AcpSessionListResult> {
+    if (!this.isAlive || !this.supportsListSessions) {
+      return { sessions: [] };
+    }
+    return this.sendRequest<AcpSessionListResult>(
+      'session/list',
+      { ...(params?.cwd ? { cwd: params.cwd } : {}) },
+      { timeoutMs: 10_000, signal },
+    );
   }
 
   async setConfigOption(sessionId: string, configId: string, value: string, signal?: AbortSignal): Promise<void> {

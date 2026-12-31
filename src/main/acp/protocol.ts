@@ -110,6 +110,19 @@ export interface AcpPromptResult {
   _meta?: Record<string, unknown>;
 }
 
+export interface AcpListedSessionInfo {
+  sessionId: string;
+  cwd?: string;
+  title?: string;
+  updatedAt?: string;
+  _meta?: Record<string, unknown>;
+}
+
+export interface AcpSessionListResult {
+  sessions?: AcpListedSessionInfo[];
+  nextCursor?: string;
+}
+
 export interface AcpSessionUpdateParams {
   sessionId: string;
   update: {
@@ -117,6 +130,7 @@ export interface AcpSessionUpdateParams {
     content?: unknown;
     toolCallId?: string;
     title?: string;
+    updatedAt?: string;
     kind?: string;
     status?: string;
     rawInput?: unknown;
@@ -401,6 +415,35 @@ function readFiniteNumber(obj: Record<string, unknown>, ...keys: string[]): numb
     }
   }
   return undefined;
+}
+
+const PLACEHOLDER_TITLE_RE = /^(?:session\s+[0-9a-f-]{6,}|new\s+(?:chat|session|conversation)|untitled|新对话)$/i;
+const MAX_AUTO_TITLE_CHARS = 28;
+
+/**
+ * Cleans an auto-generated session title (from an LLM summary or ACP `session_info_update` / `session/list`)
+ * and rejects empty or generic placeholder names such as `Session 7db354db`.
+ */
+export function sanitizeAutoSessionTitle(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const firstLine =
+    raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? '';
+  const cleaned = firstLine
+    .replace(/^#+\s*/, '')
+    .replace(/^(?:标题|title)\s*[:：]\s*/i, '')
+    .replace(/^[*_`"“”'‘’「」『』《》【】[\]]+/, '')
+    .replace(/[*_`"“”'‘’「」『』《》【】[\]]+$/, '')
+    .replace(/[。．.!！?？:：;；]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned || PLACEHOLDER_TITLE_RE.test(cleaned)) {
+    return null;
+  }
+  return cleaned.length > MAX_AUTO_TITLE_CHARS ? `${cleaned.slice(0, MAX_AUTO_TITLE_CHARS)}…` : cleaned;
 }
 
 export function extractUsageFromPromptResult(result: AcpPromptResult | undefined): AgentUsage | undefined {

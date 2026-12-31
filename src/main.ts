@@ -88,7 +88,8 @@ export default defineMainPlugin({
     });
 
     ctx.rpc.handle<{ scope?: 'global' | 'chat' } | undefined>('sessions.list', async (input) => {
-      return store.listSessions(input?.scope);
+      const list = await store.listSessions(input?.scope);
+      return list.map((item) => (runner.isSessionRunning(item.id) ? { ...item, running: true } : item));
     });
 
     ctx.rpc.handle<{ id: string }>('sessions.get', async ({ id }) => {
@@ -116,13 +117,18 @@ export default defineMainPlugin({
     );
 
     ctx.rpc.handle<{ peer: Peer }>('sessions.listForChat', async ({ peer }) => {
-      return store.listChatSessionsForPeer(peer);
+      const list = await store.listChatSessionsForPeer(peer);
+      return list.map((item) => (runner.isSessionRunning(item.id) ? { ...item, running: true } : item));
     });
 
     ctx.rpc.handle<{ id: string; title: string }>('sessions.rename', async ({ id, title }) => {
       const session = await store.getSession(id);
       if (!session) throw new Error('对话不存在');
-      session.title = title.trim() || session.title;
+      const trimmed = title.trim();
+      if (trimmed) {
+        session.title = trimmed;
+        session.titleSource = 'user';
+      }
       session.updatedAt = Date.now();
       await store.saveSession(session);
       const summary = toSessionSummary(session);
@@ -138,6 +144,7 @@ export default defineMainPlugin({
       session.messages = [];
       session.messageCount = 0;
       session.title = '新对话';
+      session.titleSource = 'default';
       session.compactedSummary = undefined;
       session.compactedUpToMessageId = undefined;
       session.context = undefined;

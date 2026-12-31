@@ -38,6 +38,7 @@ import {
   normalizePermissionOptions,
   pickPermissionOption,
   resolveCeciliaToolCall,
+  sanitizeAutoSessionTitle,
 } from './acp/protocol.ts';
 import { createLanguageModel } from './providers.ts';
 import { type AgentStore, decodeInlineImageDataUrl, toSessionSummary } from './store.ts';
@@ -66,6 +67,12 @@ const COMPACT_SYSTEM_PROMPT = [
   '5. 若在多步工具排查中途压缩，明确已查完什么、还差什么。',
   '要求：使用简洁简体中文，去掉寒暄和重复原始记录，不要编造未出现的信息。',
 ].join('\n');
+
+const TITLE_SUMMARY_SYSTEM_PROMPT =
+  '请根据下方对话内容起一个简短、具体的简体中文标题（4-14字）。直接输出标题本身，不要加引号、书名号、序号、末尾标点或任何解释。';
+
+const ACP_TITLE_FALLBACK_DELAY_MS = 2_500;
+const API_TITLE_TIMEOUT_MS = 15_000;
 
 interface LiveRunRecord {
   runId: string;
@@ -659,11 +666,115 @@ export class AgentRunner {
   private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
   private readonly liveRemoteSessions = new WeakMap<AcpClient, Set<string>>();
   private readonly remoteSessionModels = new Map<string, string>();
+  private readonly remoteToCeciliaSession = new Map<string, string>();
+  private readonly titleTasksInFlight = new Set<string>();
+  private readonly acpTitleFallbackTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(ctx: MainExtensionContext, store: AgentStore) {
     this.ctx = ctx;
     this.store = store;
-    this.acpManager = new AcpManager(ctx);
+    this.acpManager = new AcpManager(ctx, {
+      onSessionInfoUpdate: (providerId, remoteSessionId, info) => {
+        if (!info.title) return;
+        const ceciliaSessionId = this.remoteToCeciliaSession.get(`${providerId}:${remoteSessionId}`);
+        if (!ceciliaSessionId) return;
+        void this.applyAutoTitle(ceciliaSessionId, info.title);
+      },
+    });
+  }
+
+  private clearAcpTitleFallback(sessionId: string): void {
+    const timer = this.acpTitleFallbackTimers.get(sessionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.acpTitleFallbackTimers.delete(sessionId);
+    }
+  }
+
+  private async applyAutoTitle(sessionId: string, rawTitle: string): Promise<void> {
+    const cleanTitle = sanitizeAutoSessionTitle(rawTitle);
+    if (!cleanTitle) return;
+
+    const live = this.liveBySession.get(sessionId);
+    const session = live ? live.session : await this.store.getSession(sessionId);
+    if (!session || session.titleSource === 'user') return;
+    if (session.title === cleanTitle && session.titleSource === 'auto') {
+      this.clearAcpTitleFallback(sessionId);
+      return;
+    }
+
+    session.title = cleanTitle;
+    session.titleSource = 'auto';
+    this.clearAcpTitleFallback(sessionId);
+    await this.store.saveSession(stripTransientFields(session));
+    this.emit({ type: 'session:updated', session: toSessionSummary(session) });
+  }
+
+  private scheduleApiTitleSummary(params: {
+    sessionId: string;
+    provider: ProviderConfig;
+    modelId: string;
+    apiKey?: string;
+    userText: string;
+    assistantText: string;
+    boundPeerTitle?: string;
+  }): void {
+    const { sessionId, provider, modelId, apiKey, userText, assistantText, boundPeerTitle } = params;
+    if (provider.kind === 'acp' || this.titleTasksInFlight.has(sessionId)) return;
+    this.titleTasksInFlight.add(sessionId);
+
+    void (async () => {
+      try {
+        const model = createLanguageModel(this.ctx, {
+          kind: provider.kind,
+          name: provider.name,
+          baseUrl: provider.baseUrl,
+          apiKey,
+          modelId,
+        });
+        const contextLines: string[] = [];
+        if (boundPeerTitle?.trim()) {
+          contextLines.push(`会话对象：${boundPeerTitle.trim()}`);
+        }
+        contextLines.push(`用户：${userText.trim().slice(0, 500)}`);
+        contextLines.push(`助手：${assistantText.trim().slice(0, 800)}`);
+
+        const { text } = await generateText({
+          model,
+          system: TITLE_SUMMARY_SYSTEM_PROMPT,
+          prompt: contextLines.join('\n\n'),
+          maxOutputTokens: 48,
+          providerOptions: provider.kind === 'openai' ? { openai: { store: false } } : undefined,
+          abortSignal: AbortSignal.timeout(API_TITLE_TIMEOUT_MS),
+        });
+        await this.applyAutoTitle(sessionId, text);
+      } catch (error) {
+        this.ctx.logger.debug(`Auto session title summary skipped: ${formatError(error)}`);
+      } finally {
+        this.titleTasksInFlight.delete(sessionId);
+      }
+    })();
+  }
+
+  private scheduleAcpTitleFallback(sessionId: string, providerId: string, remoteSessionId: string, cwd: string): void {
+    this.clearAcpTitleFallback(sessionId);
+    const timer = setTimeout(() => {
+      this.acpTitleFallbackTimers.delete(sessionId);
+      void (async () => {
+        try {
+          const current = this.liveBySession.get(sessionId)?.session ?? (await this.store.getSession(sessionId));
+          if (!current || current.titleSource === 'user' || current.titleSource === 'auto') return;
+          const remoteTitle = await this.acpManager.lookupRemoteSessionTitle(providerId, remoteSessionId, cwd);
+          if (remoteTitle) {
+            await this.applyAutoTitle(sessionId, remoteTitle);
+          }
+        } catch (error) {
+          this.ctx.logger.debug(`ACP session title lookup skipped: ${formatError(error)}`);
+        }
+      })();
+    }, ACP_TITLE_FALLBACK_DELAY_MS);
+    timer.unref?.();
+    this.acpTitleFallbackTimers.set(sessionId, timer);
   }
 
   private emit(event: AgentStreamEvent) {
@@ -726,17 +837,28 @@ export class AgentRunner {
 
   async closeSessionBinding(session: AgentSession | null): Promise<void> {
     if (!session) return;
+    this.clearAcpTitleFallback(session.id);
     this.acpManager.mcpServer.removeScope(session.id);
     if (session.acpBinding) {
       const { providerId, remoteSessionId } = session.acpBinding;
       this.remoteSessionModels.delete(remoteSessionId);
+      this.remoteToCeciliaSession.delete(`${providerId}:${remoteSessionId}`);
       await this.acpManager.closeRemoteSession(providerId, remoteSessionId);
     }
   }
 
   dispose(): void {
+    for (const timer of this.acpTitleFallbackTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.acpTitleFallbackTimers.clear();
+    this.remoteToCeciliaSession.clear();
     this.cancelAll();
     this.acpManager.dispose();
+  }
+
+  isSessionRunning(sessionId: string): boolean {
+    return this.liveBySession.has(sessionId) || this.compactingSessions.has(sessionId);
   }
 
   /**
@@ -879,8 +1001,9 @@ export class AgentRunner {
     };
 
     const priorHistory = session.messages.slice();
-    if (session.messages.length === 0) {
+    if (session.messages.length === 0 && session.titleSource !== 'user') {
       session.title = deriveSessionTitle(prompt);
+      session.titleSource = 'default';
     }
     if (input.peer) session.peer = input.peer;
     if (input.peerTitle) session.peerTitle = input.peerTitle;
@@ -1663,6 +1786,34 @@ export class AgentRunner {
           usage,
           aborted,
         });
+
+        if (
+          !aborted &&
+          assistantMessage.text.trim().length > 0 &&
+          session.titleSource !== 'user' &&
+          session.titleSource !== 'auto'
+        ) {
+          if (provider.kind === 'acp') {
+            if (session.acpBinding) {
+              this.scheduleAcpTitleFallback(
+                session.id,
+                session.acpBinding.providerId,
+                session.acpBinding.remoteSessionId,
+                session.acpBinding.cwd,
+              );
+            }
+          } else {
+            this.scheduleApiTitleSummary({
+              sessionId: session.id,
+              provider,
+              modelId,
+              apiKey,
+              userText: userMessage.text,
+              assistantText: assistantMessage.text,
+              boundPeerTitle,
+            });
+          }
+        }
       }
     }
   }
@@ -2076,6 +2227,7 @@ export class AgentRunner {
       };
 
       const activeRemoteId = remoteSessionId;
+      this.remoteToCeciliaSession.set(`${provider.id}:${activeRemoteId}`, session.id);
       const detachHandlers = client.setSessionHandlers(activeRemoteId, {
         onUpdate: handleUpdate,
         onPermissionRequest: handlePermissionRequest,

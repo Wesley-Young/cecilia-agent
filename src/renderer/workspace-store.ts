@@ -7,6 +7,7 @@ import type { PendingPromptRequest } from './state.ts';
 export interface WorkspaceSnapshot {
   globalSessions: AgentSessionSummary[];
   chatSessions: AgentSessionSummary[];
+  runningSessionIds: ReadonlySet<string>;
   activeSession: AgentSession | null;
   /** Vertical switch direction (`1` moved down in sidebar, `-1` moved up, `0` initial/same). */
   enterDirection: -1 | 0 | 1;
@@ -35,6 +36,7 @@ class AgentWorkspaceStore {
   private snapshot: WorkspaceSnapshot = {
     globalSessions: [],
     chatSessions: [],
+    runningSessionIds: new Set(),
     activeSession: null,
     enterDirection: 0,
     loadingList: true,
@@ -54,6 +56,7 @@ class AgentWorkspaceStore {
     this.snapshot = {
       globalSessions: [],
       chatSessions: [],
+      runningSessionIds: new Set(),
       activeSession: null,
       enterDirection: 0,
       loadingList: true,
@@ -62,7 +65,30 @@ class AgentWorkspaceStore {
     };
 
     const offEvent = ctx.rpc.onEvent<AgentStreamEvent>('agent:event', (event) => {
-      if (event.type === 'session:updated') {
+      if (event.type === 'run:start') {
+        if (!this.snapshot.runningSessionIds.has(event.sessionId)) {
+          const next = new Set(this.snapshot.runningSessionIds);
+          next.add(event.sessionId);
+          this.update({ runningSessionIds: next });
+        }
+      } else if (event.type === 'run:finish' || event.type === 'run:error') {
+        if (this.snapshot.runningSessionIds.has(event.sessionId)) {
+          const next = new Set(this.snapshot.runningSessionIds);
+          next.delete(event.sessionId);
+          this.update({ runningSessionIds: next });
+        }
+      } else if (event.type === 'run:context') {
+        const has = this.snapshot.runningSessionIds.has(event.sessionId);
+        if (event.context.compacting && !has) {
+          const next = new Set(this.snapshot.runningSessionIds);
+          next.add(event.sessionId);
+          this.update({ runningSessionIds: next });
+        } else if (!event.context.compacting && has && event.runId.startsWith('compact-')) {
+          const next = new Set(this.snapshot.runningSessionIds);
+          next.delete(event.sessionId);
+          this.update({ runningSessionIds: next });
+        }
+      } else if (event.type === 'session:updated') {
         const activeSession =
           this.snapshot.activeSession && this.snapshot.activeSession.id === event.session.id
             ? {
@@ -87,7 +113,10 @@ class AgentWorkspaceStore {
       } else if (event.type === 'session:deleted') {
         const globalSessions = this.snapshot.globalSessions.filter((item) => item.id !== event.sessionId);
         const chatSessions = this.snapshot.chatSessions.filter((item) => item.id !== event.sessionId);
-        this.update({ globalSessions, chatSessions });
+        const runningSessionIds = this.snapshot.runningSessionIds.has(event.sessionId)
+          ? new Set([...this.snapshot.runningSessionIds].filter((id) => id !== event.sessionId))
+          : this.snapshot.runningSessionIds;
+        this.update({ globalSessions, chatSessions, runningSessionIds });
       } else if (event.type === 'state:updated') {
         void this.reloadList();
       }
@@ -134,7 +163,8 @@ class AgentWorkspaceStore {
     try {
       const all = await this.ctx.rpc.query<AgentSessionSummary[]>('sessions.list');
       const { globalSessions, chatSessions } = splitSessions(all);
-      this.update({ globalSessions, chatSessions, loadingList: false });
+      const runningSessionIds = new Set(all.filter((s) => s.running).map((s) => s.id));
+      this.update({ globalSessions, chatSessions, runningSessionIds, loadingList: false });
       if (this.snapshot.activeSession) return;
       if (globalSessions.length > 0) {
         await this.selectSession(globalSessions[0].id);
@@ -150,7 +180,8 @@ class AgentWorkspaceStore {
     if (!this.ctx) return;
     try {
       const all = await this.ctx.rpc.query<AgentSessionSummary[]>('sessions.list');
-      this.update(splitSessions(all));
+      const runningSessionIds = new Set(all.filter((s) => s.running).map((s) => s.id));
+      this.update({ ...splitSessions(all), runningSessionIds });
     } catch {
       // Ignore transient refresh failures.
     }

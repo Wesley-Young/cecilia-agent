@@ -184,6 +184,16 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
         if (event.session.scope !== 'chat' || !event.session.peer || !samePeer(event.session.peer, stablePeer)) {
           return;
         }
+        setSession((prev) =>
+          prev && prev.id === event.session.id
+            ? {
+                ...prev,
+                title: event.session.title,
+                updatedAt: event.session.updatedAt,
+                messageCount: event.session.messageCount,
+              }
+            : prev,
+        );
         setHistory((prev) => {
           const without = prev.filter((item) => item.id !== event.session.id);
           if (event.session.messageCount <= 0) return without;

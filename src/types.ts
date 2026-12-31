@@ -146,6 +146,8 @@ export interface AgentSessionSummary {
   messageCount: number;
   createdAt: number;
   updatedAt: number;
+  /** Transient runtime flag hydrated by the main process when this session has an active run. */
+  running?: boolean;
 }
 
 export interface AgentPermissionOption {
@@ -173,6 +175,8 @@ export interface RespondPermissionInput {
   cancelled?: boolean;
 }
 
+export type AgentSessionTitleSource = 'default' | 'auto' | 'user';
+
 export interface AgentSessionAcpBinding {
   providerId: string;
   remoteSessionId: string;
@@ -181,6 +185,8 @@ export interface AgentSessionAcpBinding {
 
 export interface AgentSession extends AgentSessionSummary {
   messages: AgentMessage[];
+  /** Tracks whether `title` is the initial prompt snippet, auto-generated, or explicitly set by the user. */
+  titleSource?: AgentSessionTitleSource;
   /** Rolling summary of earlier turns folded by auto-compaction. */
   compactedSummary?: string;
   /** Last message ID (inclusive) covered by `compactedSummary`. */
