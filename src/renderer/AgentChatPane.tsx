@@ -24,6 +24,7 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
+  type MutableRefObject,
   memo,
   useCallback,
   useEffect,
@@ -59,6 +60,12 @@ export interface AgentChatStarter {
   prompt: string;
 }
 
+export interface AgentDraftTransfer {
+  prompt: string;
+  attachments: AgentImageAttachment[];
+  selectedMessages: AgentSelectedMessagesRef | null;
+}
+
 export interface AgentChatPaneProps {
   ctx: RendererExtensionContext;
   state: AgentStateSnapshot | null;
@@ -79,6 +86,10 @@ export interface AgentChatPaneProps {
     selectedMessages?: AgentSelectedMessagesRef;
   } | null;
   onExternalTriggerConsumed?: (triggerId: string) => void;
+  /** Optional ref populated with a getter that reads the unsent draft & pending attachments. */
+  readDraftRef?: MutableRefObject<(() => AgentDraftTransfer) | null>;
+  /** Optional callback to move the current unsent draft & attachments into a fresh empty session. */
+  onMoveToNewSession?: (draft: AgentDraftTransfer) => void;
 }
 
 interface PendingDeltaOp {
@@ -863,6 +874,8 @@ export function AgentChatPane({
   onSessionChange,
   externalTrigger,
   onExternalTriggerConsumed,
+  readDraftRef,
+  onMoveToNewSession,
 }: AgentChatPaneProps) {
   const account = ctx.account.useAccount();
   const selfName = account.self?.nickname?.trim() || '你';
@@ -939,6 +952,29 @@ export function AgentChatPane({
     };
   }, []);
 
+  const draftSnapshotRef = useRef<AgentDraftTransfer>({
+    prompt: '',
+    attachments: [],
+    selectedMessages: null,
+  });
+  draftSnapshotRef.current = {
+    prompt: draft,
+    attachments: pendingAttachments,
+    selectedMessages: pendingSelectedMessages,
+  };
+
+  useEffect(() => {
+    if (!readDraftRef) return;
+    readDraftRef.current = () => ({
+      prompt: draftSnapshotRef.current.prompt,
+      attachments: [...draftSnapshotRef.current.attachments],
+      selectedMessages: draftSnapshotRef.current.selectedMessages,
+    });
+    return () => {
+      readDraftRef.current = null;
+    };
+  }, [readDraftRef]);
+
   // Reset bottom pin and active run indicator when switching sessions or hydrating an in-flight run.
   useEffect(() => {
     void sessionId;
@@ -948,6 +984,8 @@ export function AgentChatPane({
       setActiveRun(null);
     }
     setSendError(undefined);
+    setDraft('');
+    setCaretPos(0);
     setPendingAttachments([]);
     setPendingSelectedMessages(null);
     setManualCompacting(false);
@@ -1787,6 +1825,21 @@ export function AgentChatPane({
                 </span>
               );
             })}
+            {onMoveToNewSession && messages.length > 0 && !isBusy ? (
+              <button
+                type="button"
+                className="cag-attachment-new-session"
+                onClick={() =>
+                  onMoveToNewSession({
+                    prompt: draft,
+                    attachments: [...pendingAttachments],
+                    selectedMessages: pendingSelectedMessages,
+                  })
+                }
+              >
+                在新对话中问
+              </button>
+            ) : null}
           </div>
         ) : null}
         <div className="cag-prompt-wrap">

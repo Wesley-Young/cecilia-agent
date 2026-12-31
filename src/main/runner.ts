@@ -674,7 +674,7 @@ export class AgentRunner {
     };
 
     const priorHistory = session.messages.slice();
-    if (session.scope === 'global' && session.messages.length === 0) {
+    if (session.messages.length === 0) {
       session.title = deriveSessionTitle(prompt);
     }
     if (input.peer) session.peer = input.peer;

@@ -1,3 +1,4 @@
+import { type Peer, samePeer } from '@acidify/cecilia-plugin-sdk/model';
 import { defineRendererPlugin, type RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
 import { Button, Tooltip } from '@acidify/cecilia-plugin-sdk/ui';
 import { Bot } from 'lucide-react';
@@ -43,12 +44,13 @@ function CopilotHeaderButton({ activeSidePanel, openSidePanel, closeSidePanel }:
   );
 }
 
-function triggerMessageQuestion(
-  ctx: RendererExtensionContext,
-  peer: { scene: 'friend' | 'group' | 'dataline'; uin: number },
-  seq: number | null,
-  selectedText?: string,
-) {
+function isCopilotOpenForPeer(ctx: RendererExtensionContext, peer: Peer): boolean {
+  const active = ctx.workspace.getActiveChat();
+  return Boolean(active && samePeer(active.peer, peer) && active.activeSidePanel === SIDE_PANEL_ID);
+}
+
+function triggerMessageQuestion(ctx: RendererExtensionContext, peer: Peer, seq: number | null, selectedText?: string) {
+  const startNewSession = !isCopilotOpenForPeer(ctx, peer);
   ctx.workspace.openChat(peer);
   ctx.workspace.openSidePanel(SIDE_PANEL_ID);
   const prompt = selectedText?.trim()
@@ -60,6 +62,7 @@ function triggerMessageQuestion(
     target: 'chat',
     peer,
     prompt,
+    startNewSession,
   });
 }
 
@@ -115,6 +118,7 @@ export default defineRendererPlugin({
           onPress={() => {
             if (selectedIds.length === 0) return;
             const ids = [...selectedIds];
+            const startNewSession = !isCopilotOpenForPeer(ctx, conversation.peer);
             exitSelection();
             ctx.workspace.openSidePanel(SIDE_PANEL_ID);
             dispatchPendingPrompt({
@@ -127,6 +131,7 @@ export default defineRendererPlugin({
                 peerTitle: conversation.name,
                 messageIds: ids,
               },
+              startNewSession,
             });
           }}
         >
@@ -187,6 +192,7 @@ export default defineRendererPlugin({
       group: 'agent',
       priority: 20,
       onAction: ({ conversation }) => {
+        const startNewSession = !isCopilotOpenForPeer(ctx, conversation.peer);
         ctx.workspace.openChat(conversation.peer);
         ctx.workspace.openSidePanel(SIDE_PANEL_ID);
         dispatchPendingPrompt({
@@ -194,6 +200,7 @@ export default defineRendererPlugin({
           peer: conversation.peer,
           peerTitle: conversation.name,
           prompt: '看看当前会话最近的聊天记录，按话题速览大家在聊什么，关键处加上跳转链接。',
+          startNewSession,
         });
       },
     });
@@ -212,6 +219,7 @@ export default defineRendererPlugin({
 
         const activeChat = ctx.workspace.getActiveChat();
         if (activeChat) {
+          const startNewSession = !isCopilotOpenForPeer(ctx, activeChat.peer);
           ctx.workspace.openSidePanel(SIDE_PANEL_ID);
           dispatchPendingPrompt({
             target: 'chat',
@@ -219,6 +227,7 @@ export default defineRendererPlugin({
             peerTitle: activeChat.conversation.name,
             prompt: '看看这张图里有什么内容，如果有文字、梗或关键信息也顺便解释一下。',
             attachments: [attachment],
+            startNewSession,
           });
         } else {
           ctx.workspace.openNavView(NAV_VIEW_ID);

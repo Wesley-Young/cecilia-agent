@@ -90,9 +90,16 @@ export default defineMainPlugin({
       return session;
     });
 
-    ctx.rpc.handle<{ peer: Peer; peerTitle?: string }>('sessions.getForChat', async ({ peer, peerTitle }) => {
-      const session = await store.getOrCreateChatSession(peer, peerTitle);
-      return runner.hydrateSession(session);
+    ctx.rpc.handle<{ peer: Peer; peerTitle?: string; fresh?: boolean }>(
+      'sessions.getForChat',
+      async ({ peer, peerTitle, fresh }) => {
+        const session = await store.getOrCreateChatSession(peer, peerTitle, { fresh });
+        return runner.hydrateSession(session);
+      },
+    );
+
+    ctx.rpc.handle<{ peer: Peer }>('sessions.listForChat', async ({ peer }) => {
+      return store.listChatSessionsForPeer(peer);
     });
 
     ctx.rpc.handle<{ id: string; title: string }>('sessions.rename', async ({ id, title }) => {
@@ -112,9 +119,7 @@ export default defineMainPlugin({
       if (!session) throw new Error('会话不存在');
       session.messages = [];
       session.messageCount = 0;
-      if (session.scope === 'global') {
-        session.title = '新对话';
-      }
+      session.title = '新对话';
       session.compactedSummary = undefined;
       session.compactedUpToMessageId = undefined;
       session.context = undefined;

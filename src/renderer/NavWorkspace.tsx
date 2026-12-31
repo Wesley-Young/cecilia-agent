@@ -91,6 +91,7 @@ function SessionRow({
   onDelete: () => void;
   onContextMenu: (event: MouseEvent<HTMLDivElement>) => void;
 }) {
+  const showPeerSubtitle = Boolean(item.scope === 'chat' && item.peerTitle && item.peerTitle !== item.title);
   return (
     <div
       ref={rowRef}
@@ -107,7 +108,10 @@ function SessionRow({
         )}
         <div className="cag-session-text">
           <div className="cag-session-name">{item.title}</div>
-          <div className="cag-session-sub">{formatRelativeTime(item.updatedAt)}</div>
+          <div className="cag-session-sub">
+            {showPeerSubtitle ? <span className="cag-session-peer">{item.peerTitle}</span> : null}
+            <span className="cag-session-time">{formatRelativeTime(item.updatedAt)}</span>
+          </div>
         </div>
       </button>
       <button type="button" className="cag-session-delete" aria-label={`删除 ${item.title}`} onClick={onDelete}>
@@ -259,14 +263,12 @@ export function NavWorkspaceSidebar() {
   const contextMenuItems: PluginContextMenuItem[] = [];
   if (contextMenu) {
     const { item } = contextMenu;
-    if (item.scope === 'global') {
-      contextMenuItems.push({
-        id: 'rename',
-        label: '重命名',
-        icon: <Pencil size={14} />,
-        onAction: () => openRenameDialog(item),
-      });
-    }
+    contextMenuItems.push({
+      id: 'rename',
+      label: '重命名',
+      icon: <Pencil size={14} />,
+      onAction: () => openRenameDialog(item),
+    });
     if (item.messageCount > 0) {
       contextMenuItems.push(
         {
@@ -526,7 +528,10 @@ export function NavWorkspaceMain({ ctx }: { ctx: RendererExtensionContext }) {
         <div key={activeSession?.id ?? 'empty'} className={titleMotionClass}>
           <div className="cag-main-title">{activeSession?.title || '新对话'}</div>
           {boundPeer ? (
-            <Tooltip content="前往原聊天" placement="bottom">
+            <Tooltip
+              content={activeSession?.peerTitle ? `前往原聊天（${activeSession.peerTitle}）` : '前往原聊天'}
+              placement="bottom"
+            >
               <Button
                 variant="ghost"
                 size="sm"

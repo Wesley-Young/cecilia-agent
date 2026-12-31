@@ -1,16 +1,17 @@
-import { type Conversation, type Peer, peerKey } from '@acidify/cecilia-plugin-sdk/model';
+import { type Conversation, type Peer, peerKey, samePeer } from '@acidify/cecilia-plugin-sdk/model';
 import { getCeciliaSdk, type RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
-import { AlertDialog, Button, Tooltip } from '@acidify/cecilia-plugin-sdk/ui';
-import { Maximize2, Trash2, X } from 'lucide-react';
+import { AlertDialog, Button, Popover, Tooltip } from '@acidify/cecilia-plugin-sdk/ui';
+import { Check, History, Maximize2, Plus, Trash2, X } from 'lucide-react';
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import type { AgentSession } from '../types.ts';
-import { AgentChatPane, type AgentChatStarter } from './AgentChatPane.tsx';
+import type { AgentSession, AgentSessionSummary, AgentStreamEvent } from '../types.ts';
+import { AgentChatPane, type AgentChatStarter, type AgentDraftTransfer } from './AgentChatPane.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
 import {
   consumePendingPrompt,
   matchesChatPrompt,
   type PendingPromptRequest,
+  peekPendingPrompt,
   registerCopilotCloseHandler,
   subscribePendingPrompts,
   useAgentState,
@@ -28,6 +29,15 @@ const COPILOT_STARTERS: readonly AgentChatStarter[] = [
   { label: '整理链接与文件', prompt: '翻一下近期聊天里分享的链接、工具或文件，整理成清单并加上跳转链接。' },
   { label: '翻找历史记录', prompt: '翻一下这里之前聊过「」的记录，梳理来龙去脉并加上跳转链接。' },
 ];
+
+function formatRelativeTime(timestampMs: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  const d = new Date(timestampMs);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
 
 function readSavedCopilotWidth(): number {
   try {
@@ -63,8 +73,10 @@ type DrawerPhase = 'entering' | 'open' | 'closing';
 export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopilotPanelProps) {
   const { state } = useAgentState(ctx);
   const [session, setSession] = useState<AgentSession | null>(null);
+  const [history, setHistory] = useState<AgentSessionSummary[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<AgentSessionSummary | null>(null);
   const [loading, setLoading] = useState(true);
-  const [confirmClear, setConfirmClear] = useState(false);
   const [width, setWidth] = useState<number>(readSavedCopilotWidth);
   const [resizing, setResizing] = useState(false);
   const [phase, setPhase] = useState<DrawerPhase>(() => (getCeciliaSdk().env.getReducedMotion() ? 'open' : 'entering'));
@@ -78,6 +90,9 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeRef = useRef(close);
   closeRef.current = close;
+  const sessionRef = useRef<AgentSession | null>(null);
+  sessionRef.current = session;
+  const readDraftRef = useRef<(() => AgentDraftTransfer) | null>(null);
 
   // Trigger Cecilia-native spring width & slide-in on mount.
   useEffect(() => {
@@ -133,27 +148,87 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
     if (!isOpen) return;
     let cancelled = false;
     setLoading(true);
-    void ctx.rpc
-      .mutate<AgentSession>('sessions.getForChat', {
+    setHistoryOpen(false);
+
+    const pending = peekPendingPrompt((req) => matchesChatPrompt(req, stablePeer));
+    const wantsFresh = Boolean(pending?.startNewSession);
+
+    void Promise.all([
+      ctx.rpc.mutate<AgentSession>('sessions.getForChat', {
         peer: stablePeer,
         peerTitle: convNameRef.current,
-      })
-      .then((next) => {
+        fresh: wantsFresh,
+      }),
+      ctx.rpc.query<AgentSessionSummary[]>('sessions.listForChat', { peer: stablePeer }).catch(() => []),
+    ])
+      .then(([nextSession, nextHistory]) => {
         if (cancelled) return;
-        setSession(next);
+        setSession(nextSession);
+        setHistory(nextHistory);
         setLoading(false);
       })
       .catch(() => {
         if (!cancelled) setLoading(false);
       });
+
     return () => {
       cancelled = true;
     };
   }, [ctx, isOpen, stablePeer]);
 
-  // Listen for context menu prompts targeting this conversation.
+  // Keep per-chat history list live as messages are sent, renamed, or deleted.
   useEffect(() => {
     if (!isOpen) return;
+    return ctx.rpc.onEvent<AgentStreamEvent>('agent:event', (event) => {
+      if (event.type === 'session:updated') {
+        if (event.session.scope !== 'chat' || !event.session.peer || !samePeer(event.session.peer, stablePeer)) {
+          return;
+        }
+        setHistory((prev) => {
+          const without = prev.filter((item) => item.id !== event.session.id);
+          if (event.session.messageCount <= 0) return without;
+          return [event.session, ...without].sort((a, b) => b.updatedAt - a.updatedAt);
+        });
+      } else if (event.type === 'session:deleted') {
+        setHistory((prev) => prev.filter((item) => item.id !== event.sessionId));
+      }
+    });
+  }, [ctx, isOpen, stablePeer]);
+
+  // Listen for context menu / selection prompts targeting this conversation.
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const applyRequest = (req: PendingPromptRequest) => {
+      const needsFresh = Boolean(req.startNewSession) && (sessionRef.current?.messages.length ?? 0) > 0;
+      const triggerPayload = {
+        triggerId: req.id,
+        prompt: req.prompt,
+        attachments: req.attachments,
+        selectedMessages: req.selectedMessages,
+      };
+      if (!needsFresh) {
+        setExternalTrigger(triggerPayload);
+        return;
+      }
+      setLoading(true);
+      void ctx.rpc
+        .mutate<AgentSession>('sessions.getForChat', {
+          peer: stablePeer,
+          peerTitle: convNameRef.current,
+          fresh: true,
+        })
+        .then((freshSession) => {
+          setSession(freshSession);
+          setLoading(false);
+          setExternalTrigger(triggerPayload);
+        })
+        .catch(() => {
+          setLoading(false);
+          setExternalTrigger(triggerPayload);
+        });
+    };
+
     const queued = consumePendingPrompt((req) => matchesChatPrompt(req, stablePeer));
     if (queued) {
       setExternalTrigger({
@@ -167,21 +242,70 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
       if (!matchesChatPrompt(req, stablePeer)) return;
       const consumed = consumePendingPrompt((item) => item.id === req.id);
       if (consumed) {
-        setExternalTrigger({
-          triggerId: consumed.id,
-          prompt: consumed.prompt,
-          attachments: consumed.attachments,
-          selectedMessages: consumed.selectedMessages,
-        });
+        applyRequest(consumed);
       }
     });
-  }, [isOpen, stablePeer]);
+  }, [ctx, isOpen, stablePeer]);
 
-  const handleClear = async () => {
-    if (!session) return;
-    setConfirmClear(false);
-    const cleared = await ctx.rpc.mutate<AgentSession>('sessions.clear', { id: session.id });
-    setSession(cleared);
+  const startFreshSession = useCallback(
+    async (carryDraft?: AgentDraftTransfer) => {
+      const transfer = carryDraft ?? readDraftRef.current?.();
+      const hasDraftToCarry = Boolean(
+        transfer &&
+          (transfer.prompt.trim() ||
+            transfer.attachments.length > 0 ||
+            (transfer.selectedMessages && transfer.selectedMessages.messageIds.length > 0)),
+      );
+      setLoading(true);
+      setHistoryOpen(false);
+      try {
+        const freshSession = await ctx.rpc.mutate<AgentSession>('sessions.getForChat', {
+          peer: stablePeer,
+          peerTitle: convNameRef.current,
+          fresh: true,
+        });
+        setSession(freshSession);
+        if (hasDraftToCarry && transfer) {
+          setExternalTrigger({
+            triggerId: `transfer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            prompt: transfer.prompt,
+            attachments: transfer.attachments.length > 0 ? transfer.attachments : undefined,
+            selectedMessages: transfer.selectedMessages ?? undefined,
+          });
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [ctx, stablePeer],
+  );
+
+  const handleSelectHistorySession = async (targetId: string) => {
+    setHistoryOpen(false);
+    if (session?.id === targetId) return;
+    setLoading(true);
+    try {
+      const full = await ctx.rpc.query<AgentSession | null>('sessions.get', { id: targetId });
+      if (full) setSession(full);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleConfirmDeleteHistory = async () => {
+    if (!deleteTarget) return;
+    const targetId = deleteTarget.id;
+    setDeleteTarget(null);
+    await ctx.rpc.mutate('sessions.delete', { id: targetId });
+    const remaining = history.filter((item) => item.id !== targetId);
+    setHistory(remaining);
+    if (session?.id === targetId) {
+      if (remaining.length > 0) {
+        await handleSelectHistorySession(remaining[0].id);
+      } else {
+        await startFreshSession({ prompt: '', attachments: [], selectedMessages: null });
+      }
+    }
   };
 
   const handleResizePointerDown = useCallback(
@@ -228,6 +352,8 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
     .filter(Boolean)
     .join(' ');
 
+  const isCurrentSessionEmpty = !session || session.messages.length === 0;
+
   return (
     <div
       className={shellClass}
@@ -262,6 +388,68 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
                 });
               }}
             />
+            <Tooltip content="新建对话" placement="bottom">
+              <Button
+                variant="ghost"
+                size="sm"
+                isIconOnly
+                isDisabled={isCurrentSessionEmpty || loading}
+                aria-label="新建对话"
+                onPress={() => void startFreshSession()}
+              >
+                <Plus size={14} />
+              </Button>
+            </Tooltip>
+            {history.length > 0 ? (
+              <Popover
+                isOpen={historyOpen}
+                onOpenChange={setHistoryOpen}
+                placement="bottom end"
+                aria-label="本聊历史对话"
+                className="cag-history-popover"
+                trigger={
+                  <Button variant="ghost" size="sm" isIconOnly aria-label="历史对话">
+                    <History size={14} />
+                  </Button>
+                }
+              >
+                <div className="cag-history-list">
+                  {history.map((item) => {
+                    const active = session?.id === item.id;
+                    return (
+                      <div
+                        key={item.id}
+                        className={active ? 'cag-history-item cag-history-item-active' : 'cag-history-item'}
+                      >
+                        <button
+                          type="button"
+                          className="cag-history-select"
+                          onClick={() => void handleSelectHistorySession(item.id)}
+                        >
+                          <div className="cag-history-title">{item.title}</div>
+                          <div className="cag-history-meta">
+                            <span>{formatRelativeTime(item.updatedAt)}</span>
+                            <span>{item.messageCount} 条</span>
+                          </div>
+                        </button>
+                        {active ? <Check size={13} className="cag-history-check" aria-hidden="true" /> : null}
+                        <button
+                          type="button"
+                          className="cag-history-delete"
+                          aria-label={`删除 ${item.title}`}
+                          onClick={() => {
+                            setHistoryOpen(false);
+                            setDeleteTarget(item);
+                          }}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </Popover>
+            ) : null}
             {session ? (
               <Tooltip content="在工作台打开" placement="bottom">
                 <Button
@@ -274,11 +462,6 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
                   <Maximize2 size={13} />
                 </Button>
               </Tooltip>
-            ) : null}
-            {session && session.messages.length > 0 ? (
-              <Button variant="ghost" size="sm" isIconOnly aria-label="清空对话" onPress={() => setConfirmClear(true)}>
-                <Trash2 size={14} />
-              </Button>
             ) : null}
             <Button variant="ghost" size="sm" isIconOnly aria-label="关闭" onPress={startAnimatedClose}>
               <X size={15} />
@@ -298,17 +481,19 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
           onSessionChange={setSession}
           externalTrigger={externalTrigger}
           onExternalTriggerConsumed={() => setExternalTrigger(null)}
+          readDraftRef={readDraftRef}
+          onMoveToNewSession={(transfer) => void startFreshSession(transfer)}
         />
 
         <AlertDialog
-          isOpen={confirmClear}
-          title="清空对话"
-          description="仅清空此处的 Copilot 记录，不影响 QQ 聊天记录。"
-          confirmLabel="清空"
+          isOpen={Boolean(deleteTarget)}
+          title="删除对话"
+          description={deleteTarget ? `删除「${deleteTarget.title}」？不影响 QQ 聊天记录。` : ''}
+          confirmLabel="删除"
           cancelLabel="取消"
           danger
-          onCancel={() => setConfirmClear(false)}
-          onConfirm={() => void handleClear()}
+          onCancel={() => setDeleteTarget(null)}
+          onConfirm={() => void handleConfirmDeleteHistory()}
         />
       </aside>
     </div>

@@ -1,5 +1,5 @@
 import type { MainExtensionContext } from '@acidify/cecilia-plugin-sdk/main';
-import { type Peer, peerKey } from '@acidify/cecilia-plugin-sdk/model';
+import { type Peer, samePeer } from '@acidify/cecilia-plugin-sdk/model';
 
 import {
   type AgentSession,
@@ -116,10 +116,6 @@ export function toSessionSummary(session: AgentSession): AgentSessionSummary {
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
   };
-}
-
-export function chatSessionIdForPeer(peer: Peer): string {
-  return `chat-${peerKey(peer).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
 }
 
 export class AgentStore {
@@ -418,9 +414,10 @@ export class AgentStore {
     title?: string;
   }): Promise<AgentSession> {
     const now = Date.now();
+    const idPrefix = input.scope === 'chat' ? 'chat' : 'sess';
     const session: AgentSession = {
-      id: input.id ?? `sess-${randomUUID().slice(0, 10)}`,
-      title: input.title?.trim() || (input.scope === 'chat' ? input.peerTitle || 'Copilot' : '新对话'),
+      id: input.id ?? `${idPrefix}-${randomUUID().slice(0, 10)}`,
+      title: input.title?.trim() || '新对话',
       scope: input.scope,
       peer: input.peer,
       peerTitle: input.peerTitle,
@@ -434,23 +431,61 @@ export class AgentStore {
     return session;
   }
 
-  async getOrCreateChatSession(peer: Peer, peerTitle?: string): Promise<AgentSession> {
-    const id = chatSessionIdForPeer(peer);
-    const existing = await this.getSession(id);
-    if (existing) {
-      if (peerTitle && existing.peerTitle !== peerTitle) {
-        existing.peerTitle = peerTitle;
-        existing.title = peerTitle;
-        await this.saveSession(existing);
+  async listChatSessionsForPeer(peer: Peer): Promise<AgentSessionSummary[]> {
+    const sessions = await this.readAllSessions();
+    const matched = sessions.filter(
+      (item) => item.scope === 'chat' && item.peer && samePeer(item.peer, peer) && item.messages.length > 0,
+    );
+    matched.sort((a, b) => b.updatedAt - a.updatedAt);
+    return matched.map(toSessionSummary);
+  }
+
+  async getOrCreateChatSession(peer: Peer, peerTitle?: string, options?: { fresh?: boolean }): Promise<AgentSession> {
+    const sessions = await this.readAllSessions();
+    const matched = sessions
+      .filter((item) => item.scope === 'chat' && item.peer && samePeer(item.peer, peer))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+
+    if (options?.fresh) {
+      const existingEmpty = matched.find((item) => item.messages.length === 0);
+      if (existingEmpty) {
+        let changed = false;
+        if (peerTitle && existingEmpty.peerTitle !== peerTitle) {
+          existingEmpty.peerTitle = peerTitle;
+          changed = true;
+        }
+        if (existingEmpty.title !== '新对话') {
+          existingEmpty.title = '新对话';
+          changed = true;
+        }
+        existingEmpty.updatedAt = Date.now();
+        if (changed) {
+          await this.saveSession(existingEmpty);
+        }
+        return existingEmpty;
       }
-      return existing;
+      return this.createSession({
+        scope: 'chat',
+        peer,
+        peerTitle,
+        title: '新对话',
+      });
     }
+
+    const latest = matched[0];
+    if (latest) {
+      if (peerTitle && latest.peerTitle !== peerTitle) {
+        latest.peerTitle = peerTitle;
+        await this.saveSession(latest);
+      }
+      return latest;
+    }
+
     return this.createSession({
-      id,
       scope: 'chat',
       peer,
       peerTitle,
-      title: peerTitle || 'Copilot',
+      title: '新对话',
     });
   }
 

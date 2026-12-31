@@ -19,6 +19,8 @@ export interface PendingPromptRequest {
   prompt: string;
   attachments?: AgentImageAttachment[];
   selectedMessages?: AgentSelectedMessagesRef;
+  /** When true, opens a fresh empty Copilot session instead of appending to the previous conversation. */
+  startNewSession?: boolean;
 }
 
 type PromptListener = (req: PendingPromptRequest) => void;
@@ -53,6 +55,10 @@ export function dispatchPendingPrompt(req: Omit<PendingPromptRequest, 'id'>): vo
   for (const listener of promptListeners) {
     listener(full);
   }
+}
+
+export function peekPendingPrompt(predicate: (req: PendingPromptRequest) => boolean): PendingPromptRequest | undefined {
+  return pendingQueue.find(predicate);
 }
 
 export function consumePendingPrompt(
