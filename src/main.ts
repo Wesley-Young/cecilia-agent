@@ -107,7 +107,7 @@ export default defineMainPlugin({
 
     ctx.rpc.handle<{ id: string; title: string }>('sessions.rename', async ({ id, title }) => {
       const session = await store.getSession(id);
-      if (!session) throw new Error('会话不存在');
+      if (!session) throw new Error('对话不存在');
       session.title = title.trim() || session.title;
       session.updatedAt = Date.now();
       await store.saveSession(session);
@@ -119,7 +119,7 @@ export default defineMainPlugin({
     ctx.rpc.handle<{ id: string }>('sessions.clear', async ({ id }) => {
       runner.cancelSession(id);
       const session = await store.getSession(id);
-      if (!session) throw new Error('会话不存在');
+      if (!session) throw new Error('对话不存在');
       session.messages = [];
       session.messageCount = 0;
       session.title = '新对话';

@@ -207,14 +207,14 @@ export default defineRendererPlugin({
 
     ctx.menus.register('menu.image-viewer', {
       id: 'analyze-image',
-      label: '用 Copilot 分析图片',
+      label: '用 Copilot 分析',
       icon: <Bot size={14} />,
       group: 'agent',
       priority: 20,
       onAction: ({ image }) => {
         const attachment =
           image.type === 'image'
-            ? { kind: 'image' as const, fileId: image.fileId, label: image.summary || '聊天图片' }
+            ? { kind: 'image' as const, fileId: image.fileId, label: image.summary || '图片' }
             : { kind: 'url' as const, url: image.url, label: image.summary || '图片' };
 
         const activeChat = ctx.workspace.getActiveChat();

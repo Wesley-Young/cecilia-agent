@@ -200,7 +200,7 @@ function ProviderEditorDialog({
           type="password"
           value={form.apiKey}
           onChange={(value) => setForm((prev) => ({ ...prev, apiKey: value, clearApiKey: false }))}
-          placeholder={form.hasApiKey && !form.clearApiKey ? '已保存，留空不变' : '留空表示无需鉴权'}
+          placeholder={form.hasApiKey && !form.clearApiKey ? '已保存，留空不变' : '留空则不鉴权'}
           monospace
           labelAction={
             form.hasApiKey && !form.clearApiKey ? (
@@ -385,25 +385,24 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
   );
 
   const webKeySourceText = state.hasWebToolsApiKey
-    ? '当前使用独立 API Key'
+    ? '使用独立 API Key'
     : state.reusableDeepSeekProvider
-      ? `自动复用供应商「${state.reusableDeepSeekProvider.name}」的 API Key`
-      : '请填写独立 API Key，或在「供应商」中添加 api.deepseek.com 渠道';
+      ? `复用「${state.reusableDeepSeekProvider.name}」的 API Key`
+      : '需填写 API Key 或添加 api.deepseek.com 供应商';
 
   const webContent = (
     <div className="cag-settings-section">
       <Card className="cag-provider-card">
         <div className="cag-provider-main">
           <div className="cag-provider-head">
-            <span className="cag-provider-name">网页内容读取</span>
+            <span className="cag-provider-name">网页读取</span>
           </div>
-          <div className="cag-web-sub">直接抓取并提取聊天或搜索结果中的网页正文，无需额外密钥</div>
         </div>
         <div className="cag-provider-actions">
           <Switch
             size="sm"
             isSelected={state.settings.webFetchEnabled}
-            aria-label="启用网页内容读取"
+            aria-label="启用网页读取"
             onChange={(selected) => void handleToggleWebFetch(selected)}
           />
         </div>
@@ -427,15 +426,15 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
       </Card>
 
       <TextField
-        label="DeepSeek 搜索独立 API Key（可选）"
+        label="独立 API Key"
         type="password"
         value={webApiKey}
         onChange={setWebApiKey}
         placeholder={
           state.hasWebToolsApiKey
-            ? '已设置独立密钥，留空保持不变'
+            ? '已保存，留空不变'
             : state.reusableDeepSeekProvider
-              ? `留空则复用「${state.reusableDeepSeekProvider.name}」的密钥`
+              ? `留空复用「${state.reusableDeepSeekProvider.name}」`
               : 'sk-...'
         }
         monospace
@@ -453,10 +452,9 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
   const promptContent = (
     <div className="cag-settings-section">
       <TextArea
-        label="附加系统提示词"
+        label="附加提示词"
         value={systemPrompt}
         onChange={setSystemPrompt}
-        placeholder="可选"
         rows={12}
         className="cag-prompt-editor"
       />
@@ -514,7 +512,7 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
       <AlertDialog
         isOpen={Boolean(deleteTarget)}
         title="删除供应商"
-        description={deleteTarget ? `删除「${deleteTarget.name}」及其已保存的密钥？` : ''}
+        description={deleteTarget ? `删除「${deleteTarget.name}」及已保存的密钥？` : ''}
         confirmLabel="删除"
         cancelLabel="取消"
         danger

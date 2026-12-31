@@ -61,7 +61,7 @@ export function decodeInlineImageDataUrl(dataUrl: string): { data: Uint8Array; m
     throw new Error('图片内容为空');
   }
   if (buffer.byteLength > MAX_INLINE_IMAGE_BYTES) {
-    throw new Error('单张图片不能超过 4 MB');
+    throw new Error('图片不能超过 4 MB');
   }
   return {
     data: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength),

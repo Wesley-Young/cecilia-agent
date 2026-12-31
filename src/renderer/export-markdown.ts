@@ -54,7 +54,7 @@ export function formatSessionAsMarkdown(session: AgentSession): string {
         tags.push(`已选 ${msg.selectedMessages.messageIds.length} 条消息`);
       }
       if (msg.attachments && msg.attachments.length > 0) {
-        tags.push(...msg.attachments.map((att) => `图片：${att.label || '附带图片'}`));
+        tags.push(...msg.attachments.map((att) => `图片：${att.label || '图片'}`));
       }
       if (tags.length > 0) {
         lines.push('', `> 附带：${tags.join('，')}`);
@@ -63,8 +63,8 @@ export function formatSessionAsMarkdown(session: AgentSession): string {
         lines.push('', msg.text.trim());
       }
     } else {
-      const modelSuffix = msg.modelLabel ? ` · ${msg.modelLabel}` : '';
-      lines.push('', `## Agent${modelSuffix}${stamp ? `（${stamp}）` : ''}`);
+      const modelSuffix = msg.modelLabel ? `（${msg.modelLabel}）` : '';
+      lines.push('', `## Agent${modelSuffix}${stamp ? ` ${stamp}` : ''}`);
       if (msg.text.trim()) {
         lines.push('', cleanCitationsForExport(msg.text.trim()));
       } else if (msg.error) {

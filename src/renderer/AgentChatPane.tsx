@@ -209,8 +209,8 @@ interface SlashCommandDef {
 }
 
 const SLASH_COMMANDS: readonly SlashCommandDef[] = [
-  { name: 'clear', usage: '/clear', description: '清空当前对话' },
-  { name: 'compact', usage: '/compact', description: '压缩当前上下文' },
+  { name: 'clear', usage: '/clear', description: '清空对话' },
+  { name: 'compact', usage: '/compact', description: '压缩上下文' },
 ];
 
 const SLASH_INPUT_RE = /^\/([a-zA-Z]*)$/;
@@ -431,11 +431,11 @@ function ContextMeter({ context, compact }: { context?: AgentContextSnapshot; co
         : 'cag-context-meter';
 
   const tooltipLines = [
-    `当前上下文：${used.toLocaleString('en-US')} / ${limit.toLocaleString('en-US')} tokens（${exactPercent}%）`,
-    `达到 ${formatTokenCount(limit)} 时自动压缩`,
+    `上下文 ${used.toLocaleString('en-US')} / ${limit.toLocaleString('en-US')} tokens（${exactPercent}%）`,
+    `达 ${formatTokenCount(limit)} 自动压缩`,
   ];
   if (compactionCount > 0) {
-    tooltipLines.push(`本会话已自动压缩 ${compactionCount} 次`);
+    tooltipLines.push(`已压缩 ${compactionCount} 次`);
   }
 
   return (
@@ -641,7 +641,7 @@ const WorkStepsGroup = memo(function WorkStepsGroup({
     if (runningLabels.length === 1) {
       title = runningCalls.length > 1 ? `正在${runningLabels[0]} ×${runningCalls.length}` : `正在${runningLabels[0]}`;
     } else {
-      title = `正在调用 ${runningCalls.length} 项工具`;
+      title = `正在调用 ${runningCalls.length} 个工具`;
     }
     summary = `已完成 ${finishedCount}/${toolCalls.length}`;
   } else if (isReasoningLive) {
@@ -649,7 +649,7 @@ const WorkStepsGroup = memo(function WorkStepsGroup({
     summary = toolCalls.length > 0 ? `已调用 ${toolCalls.length} 次工具` : undefined;
   } else if (toolCalls.length > 0) {
     const baseTitle = reasoningCount > 0 ? `思考并调用 ${toolCalls.length} 次工具` : `调用 ${toolCalls.length} 次工具`;
-    title = errorCount > 0 ? `${baseTitle}（${errorCount} 项失败）` : baseTitle;
+    title = errorCount > 0 ? `${baseTitle}（${errorCount} 次失败）` : baseTitle;
     summary = summarizeToolCalls(toolCalls);
   } else {
     title = '思考';
@@ -726,7 +726,7 @@ const UserFeedRow = memo(function UserFeedRow({
         width: 0,
         height: 0,
         subType: 'normal',
-        summary: att.label || '聊天图片',
+        summary: att.label || '图片',
       });
       return;
     }
@@ -779,7 +779,7 @@ const UserFeedRow = memo(function UserFeedRow({
                 onClick={() => handlePreviewAttachment(att)}
               >
                 <ImageIcon size={12} />
-                <span>{att.label || '附带图片'}</span>
+                <span>{att.label || '图片'}</span>
               </button>
             ))}
           </div>
@@ -908,7 +908,7 @@ const AssistantFeedRow = memo(function AssistantFeedRow({
         {showWaitingIndicator ? (
           <div className="cag-msg-pending">
             <Spinner size="sm" />
-            <span>{compacting ? '压缩上下文中' : parts.length === 0 ? '生成中' : '处理中'}</span>
+            <span>{compacting ? '压缩中' : parts.length === 0 ? '生成中' : '处理中'}</span>
           </div>
         ) : null}
         {message.error ? (
@@ -1319,7 +1319,7 @@ export function AgentChatPane({
       const trimmed = text.trim();
       if (!trimmed || !session || activeRun) return;
       if (!selectedModel) {
-        setSendError('请先在插件设置中添加供应商与模型');
+        setSendError('请先在设置中添加供应商与模型');
         return;
       }
 
@@ -1351,7 +1351,7 @@ export function AgentChatPane({
   const regenerateLast = useCallback(async () => {
     if (!session || activeRun) return;
     if (!selectedModel) {
-      setSendError('请先在插件设置中添加供应商与模型');
+      setSendError('请先在设置中添加供应商与模型');
       return;
     }
 
@@ -1488,7 +1488,7 @@ export function AgentChatPane({
 
       if (command === 'compact') {
         if (!selectedModel) {
-          setSendError('请先在插件设置中添加供应商与模型');
+          setSendError('请先在设置中添加供应商与模型');
           return;
         }
         setManualCompacting(true);
@@ -1503,7 +1503,7 @@ export function AgentChatPane({
           const updated = await ctx.rpc.mutate<AgentSession>('agent.compact', payload);
           onSessionChangeRef.current(() => updated);
         } catch (error) {
-          setSendError(error instanceof Error ? error.message : '压缩上下文失败');
+          setSendError(error instanceof Error ? error.message : '压缩失败');
         } finally {
           setManualCompacting(false);
         }
@@ -1541,7 +1541,7 @@ export function AgentChatPane({
           kind: 'inline',
           dataUrl,
           mimeType: prepared.mimeType,
-          label: file.name?.trim() || '粘贴图片',
+          label: file.name?.trim() || '图片',
         });
       } catch {
         skippedUnsupported += 1;
@@ -1552,11 +1552,11 @@ export function AgentChatPane({
       setPendingAttachments((prev) => {
         const slots = Math.max(0, MAX_PENDING_IMAGES - prev.length);
         if (slots === 0) {
-          toast(`最多附带 ${MAX_PENDING_IMAGES} 张图片`);
+          toast(`最多添加 ${MAX_PENDING_IMAGES} 张图片`);
           return prev;
         }
         if (added.length > slots) {
-          toast(`最多附带 ${MAX_PENDING_IMAGES} 张图片，已保留前 ${slots} 张`);
+          toast(`最多添加 ${MAX_PENDING_IMAGES} 张图片，已保留前 ${slots} 张`);
         }
         return [...prev, ...added.slice(0, slots)];
       });
@@ -1564,7 +1564,7 @@ export function AgentChatPane({
     }
 
     if (skippedOversize > 0) {
-      setSendError('单张图片不能超过 4 MB');
+      setSendError('图片不能超过 4 MB');
     } else if (skippedUnsupported > 0 && added.length === 0) {
       setSendError('仅支持 PNG、JPEG、GIF 或 WebP 图片');
     }
@@ -1790,7 +1790,7 @@ export function AgentChatPane({
                 <Bot size={20} />
               </div>
               <div className="cag-empty-title">{!selectedModel ? '未配置模型' : peerTitle || 'Agent'}</div>
-              {!selectedModel ? <p className="cag-empty-desc">请在插件设置中添加供应商与模型</p> : null}
+              {!selectedModel ? <p className="cag-empty-desc">请在设置中添加供应商与模型</p> : null}
               {selectedModel && starters.length > 0 ? (
                 <div className="cag-starters">
                   {starters.map((item) => (
@@ -1876,7 +1876,7 @@ export function AgentChatPane({
               {atLoading && atMatches.length === 0 ? (
                 <div className="cag-at-loading">
                   <Spinner size="sm" />
-                  <span>加载列表…</span>
+                  <span>加载中…</span>
                 </div>
               ) : (
                 atMatches.map((item, idx) => {
@@ -1940,12 +1940,12 @@ export function AgentChatPane({
                           aria-label={`预览 ${att.label || '图片'}`}
                           onClick={() => ctx.media.openImage({ url: previewSrc, summary: att.label })}
                         >
-                          <img src={previewSrc} alt={att.label || '附带图片'} className="cag-attachment-thumb" />
+                          <img src={previewSrc} alt={att.label || '图片'} className="cag-attachment-thumb" />
                         </button>
                       ) : (
                         <ImageIcon size={12} />
                       )}
-                      <span className="cag-attachment-label">{att.label || '附带图片'}</span>
+                      <span className="cag-attachment-label">{att.label || '图片'}</span>
                       <button
                         type="button"
                         className="cag-attachment-remove"
@@ -1969,7 +1969,7 @@ export function AgentChatPane({
                       })
                     }
                   >
-                    在新对话中问
+                    新对话提问
                   </button>
                 ) : null}
               </div>
@@ -1979,7 +1979,7 @@ export function AgentChatPane({
               className="cag-prompt-input"
               rows={1}
               value={draft}
-              placeholder={selectedModel ? '输入消息、@ 提及、/ 命令或粘贴图片…' : '请先配置模型'}
+              placeholder={selectedModel ? '输入消息、@ 提及或 / 命令' : '未配置模型'}
               disabled={!selectedModel || loading}
               onChange={(event) => {
                 setDraft(event.target.value);
@@ -2010,7 +2010,7 @@ export function AgentChatPane({
                   type="button"
                   className="cag-prompt-icon-btn"
                   aria-label="添加图片"
-                  title="添加图片（也支持粘贴或拖入）"
+                  title="添加图片"
                   disabled={!selectedModel || loading || isBusy}
                   onClick={() => fileInputRef.current?.click()}
                 >
@@ -2058,7 +2058,7 @@ export function AgentChatPane({
         <div className="cag-drop-overlay" aria-hidden="true">
           <div className="cag-drop-overlay-inner">
             <ImagePlus size={20} />
-            <span>松开以添加图片</span>
+            <span>松开添加图片</span>
           </div>
         </div>
       ) : null}

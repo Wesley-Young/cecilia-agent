@@ -406,7 +406,7 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
                 onOpenChange={setHistoryOpen}
                 placement="bottom end"
                 offset={6}
-                aria-label="本聊历史对话"
+                aria-label="历史对话"
                 className="cag-history-popover"
                 trigger={
                   <Button variant="ghost" size="sm" isIconOnly aria-label="历史对话">

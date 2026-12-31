@@ -239,7 +239,7 @@ export function NavWorkspaceSidebar() {
     try {
       const full = activeSession?.id === id ? activeSession : await workspaceStore.fetchSession(id);
       if (!full || full.messages.length === 0) {
-        toast('该对话暂无可导出的消息');
+        toast('暂无可导出内容');
         return;
       }
       if (mode === 'download') {
@@ -474,7 +474,7 @@ export function NavWorkspaceSidebar() {
         description={
           deleteTarget
             ? deleteTarget.scope === 'chat'
-              ? `删除「${deleteTarget.title}」的 Copilot 记录？不影响 QQ 聊天记录。`
+              ? `删除「${deleteTarget.title}」？不影响 QQ 聊天记录。`
               : `删除「${deleteTarget.title}」后无法恢复。`
             : ''
         }
@@ -529,7 +529,7 @@ export function NavWorkspaceMain({ ctx }: { ctx: RendererExtensionContext }) {
           <div className="cag-main-title">{activeSession?.title || '新对话'}</div>
           {boundPeer ? (
             <Tooltip
-              content={activeSession?.peerTitle ? `前往原聊天（${activeSession.peerTitle}）` : '前往原聊天'}
+              content={activeSession?.peerTitle ? `前往「${activeSession.peerTitle}」` : '前往原聊天'}
               placement="bottom"
             >
               <Button

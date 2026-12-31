@@ -63,7 +63,7 @@ function formatError(error: unknown): string {
   if (typeof error === 'string' && error.trim()) {
     return error.trim();
   }
-  return '请求失败，请检查模型配置或网络连接。';
+  return '请求失败，请检查配置或网络';
 }
 
 function formatLocalMinute(timestampMs: number): string {
@@ -590,7 +590,7 @@ export class AgentRunner {
     const [providers, settings] = await Promise.all([this.store.getProviders(), this.store.getSettings()]);
     const enabled = providers.filter((p) => p.enabled && p.models.length > 0);
     if (enabled.length === 0) {
-      throw new Error('请先在插件设置中添加供应商与模型');
+      throw new Error('请先在设置中添加供应商与模型');
     }
 
     const desiredProviderId = providerId || settings.lastProviderId;
@@ -616,12 +616,12 @@ export class AgentRunner {
     }
 
     if (this.liveBySession.has(input.sessionId) || this.compactingSessions.has(input.sessionId)) {
-      throw new Error('当前对话正在处理中');
+      throw new Error('正在处理中');
     }
 
     const session = await this.store.getSession(input.sessionId);
     if (!session) {
-      throw new Error('会话不存在，请新建对话后重试');
+      throw new Error('对话不存在，请新建后重试');
     }
 
     const { provider, modelId, apiKey } = await this.resolveModel(input.providerId, input.modelId);
@@ -734,12 +734,12 @@ export class AgentRunner {
 
   async regenerateLast(input: RegenerateAgentInput): Promise<RunAgentOutput> {
     if (this.liveBySession.has(input.sessionId) || this.compactingSessions.has(input.sessionId)) {
-      throw new Error('当前对话正在处理中');
+      throw new Error('正在处理中');
     }
 
     const session = await this.store.getSession(input.sessionId);
     if (!session || session.messages.length === 0) {
-      throw new Error('没有可重新生成的消息');
+      throw new Error('无可重新生成的消息');
     }
 
     // Find the last user message and discard any trailing assistant reply after it.
@@ -751,7 +751,7 @@ export class AgentRunner {
       }
     }
     if (lastUserIndex === -1) {
-      throw new Error('没有可重新生成的消息');
+      throw new Error('无可重新生成的消息');
     }
 
     const userMessage = session.messages[lastUserIndex];
@@ -831,22 +831,22 @@ export class AgentRunner {
 
   async compactSession(input: CompactSessionInput): Promise<AgentSession> {
     if (this.liveBySession.has(input.sessionId) || this.compactingSessions.has(input.sessionId)) {
-      throw new Error('当前对话正在处理中');
+      throw new Error('正在处理中');
     }
 
     const session = await this.store.getSession(input.sessionId);
     if (!session || session.messages.length === 0) {
-      throw new Error('当前没有可压缩的对话记录');
+      throw new Error('暂无可压缩内容');
     }
 
     const { summary: existingSummary, messages: effectiveHistory } = resolveEffectiveHistory(session.messages, session);
     if (effectiveHistory.length === 0) {
-      throw new Error('当前上下文已是最新压缩状态');
+      throw new Error('上下文已压缩');
     }
 
     const foldTargetId = effectiveHistory.at(-1)?.id;
     if (!foldTargetId) {
-      throw new Error('当前没有可压缩的对话记录');
+      throw new Error('暂无可压缩内容');
     }
 
     const { provider, modelId, apiKey } = await this.resolveModel(input.providerId, input.modelId);
