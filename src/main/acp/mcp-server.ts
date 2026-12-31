@@ -2,6 +2,7 @@ import type { MainExtensionContext } from '@acidify/cecilia-plugin-sdk/main';
 import type { Peer } from '@acidify/cecilia-plugin-sdk/model';
 import { z } from 'zod';
 
+import { type BatchApprovalRequester, CONTACT_WRITE_TOOL_NAME } from '../contact-write.ts';
 import {
   type CeciliaToolRuntime,
   createCeciliaReadOnlyTools,
@@ -43,6 +44,15 @@ export const CECILIA_READONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'web_search',
 ]);
 
+/** Cecilia MCP tools that enforce their own mandatory interactive fine-grained approval card inside `execute()`. */
+export const CECILIA_SELF_GATED_TOOL_NAMES: ReadonlySet<string> = new Set([CONTACT_WRITE_TOOL_NAME]);
+
+/** All Cecilia MCP tools (read-only tools + self-gated write tools with mandatory in-app approval). */
+export const CECILIA_MCP_TOOL_NAMES: ReadonlySet<string> = new Set([
+  ...CECILIA_READONLY_TOOL_NAMES,
+  ...CECILIA_SELF_GATED_TOOL_NAMES,
+]);
+
 interface JsonRpcRequest {
   jsonrpc?: string;
   id?: string | number | null;
@@ -74,6 +84,7 @@ export interface McpSessionScopeConfig {
   runtime?: CeciliaToolRuntime;
   webFetchEnabled: boolean;
   webToolsApiKey?: string;
+  requestBatchApproval?: BatchApprovalRequester;
   getAbortSignal?: () => AbortSignal | undefined;
   onToolCompleted?: (toolName: string, summary: string) => void;
 }
@@ -439,6 +450,7 @@ export class CeciliaMcpServer {
       webFetchEnabled: scope.config.webFetchEnabled,
       webToolsApiKey: scope.config.webToolsApiKey,
       runtime: scope.runtime,
+      requestBatchApproval: scope.config.requestBatchApproval,
     }) as unknown as Record<string, AiToolLike>;
   }
 

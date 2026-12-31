@@ -187,6 +187,7 @@ export const TOOL_LABELS: Record<string, string> = {
   list_groups: '查询群聊列表',
   get_user_profile: '查看用户资料',
   get_group_members: '查看群成员',
+  apply_contact_changes: '整理联系人分组与备注',
   expand_forward: '展开合并转发',
   inspect_image: '查看聊天图片',
   read_chat_file: '读取聊天文件',

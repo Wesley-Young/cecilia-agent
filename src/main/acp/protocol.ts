@@ -1,5 +1,5 @@
 import type { AcpProbeSummary, AgentPermissionOption, AgentUsage } from '../../types.ts';
-import { CECILIA_MCP_SERVER_NAME, CECILIA_READONLY_TOOL_NAMES } from './mcp-server.ts';
+import { CECILIA_MCP_SERVER_NAME, CECILIA_MCP_TOOL_NAMES } from './mcp-server.ts';
 
 export interface AcpClientCapabilities {
   fs?: {
@@ -220,7 +220,7 @@ export function resolveCeciliaToolCall(params: {
   if (
     isCeciliaMcpServerName(fromInput?.serverName) &&
     fromInput?.toolName &&
-    CECILIA_READONLY_TOOL_NAMES.has(fromInput.toolName)
+    CECILIA_MCP_TOOL_NAMES.has(fromInput.toolName)
   ) {
     return {
       toolName: fromInput.toolName,
@@ -244,7 +244,7 @@ export function resolveCeciliaToolCall(params: {
       if (
         isCeciliaMcpServerName(fromMeta?.serverName) &&
         fromMeta?.toolName &&
-        CECILIA_READONLY_TOOL_NAMES.has(fromMeta.toolName)
+        CECILIA_MCP_TOOL_NAMES.has(fromMeta.toolName)
       ) {
         return { toolName: fromMeta.toolName };
       }
@@ -268,7 +268,7 @@ export function extractCeciliaToolName(rawNameOrTitle: string | undefined): stri
   if (!rawNameOrTitle) return null;
   const trimmed = rawNameOrTitle.trim();
   if (!trimmed || trimmed.endsWith('.json')) return null;
-  if (CECILIA_READONLY_TOOL_NAMES.has(trimmed)) return trimmed;
+  if (CECILIA_MCP_TOOL_NAMES.has(trimmed)) return trimmed;
 
   const prefixPatterns = [
     new RegExp(`^mcp__${CECILIA_MCP_SERVER_NAME}(?:_[a-z0-9]+)?__([a-z0-9_]+)$`, 'i'),
@@ -278,7 +278,7 @@ export function extractCeciliaToolName(rawNameOrTitle: string | undefined): stri
   ];
   for (const re of prefixPatterns) {
     const match = re.exec(trimmed);
-    if (match?.[1] && CECILIA_READONLY_TOOL_NAMES.has(match[1])) {
+    if (match?.[1] && CECILIA_MCP_TOOL_NAMES.has(match[1])) {
       return match[1];
     }
   }
@@ -298,7 +298,7 @@ export function isCeciliaReadOnlyToolCall(params: {
       (params.rawInput as Record<string, unknown>).Path ?? (params.rawInput as Record<string, unknown>).path;
     if (typeof pathVal === 'string') {
       const schemaMatch = MCP_SCHEMA_PATH_RE.exec(pathVal);
-      if (schemaMatch?.[1] && CECILIA_READONLY_TOOL_NAMES.has(schemaMatch[1])) {
+      if (schemaMatch?.[1] && CECILIA_MCP_TOOL_NAMES.has(schemaMatch[1])) {
         return true;
       }
     }

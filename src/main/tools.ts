@@ -27,6 +27,12 @@ import { tool } from 'ai';
 import { z } from 'zod';
 
 import {
+  type BatchApprovalRequester,
+  CONTACT_WRITE_TOOL_NAME,
+  createContactWriteTools,
+  summarizeContactWriteResult,
+} from './contact-write.ts';
+import {
   buildConversationStatsReport,
   buildCrossConversationActivityReport,
   buildLocalScanConversationStatsReport,
@@ -1428,6 +1434,8 @@ export interface CreateCeciliaToolsOptions {
   webToolsApiKey?: string;
   /** Optional shared tool runtime so pre-attached selected messages register media/forward refs for subsequent tool calls. */
   runtime?: CeciliaToolRuntime;
+  /** Interactive fine-grained batch approval requester; enables contact write tools when provided. */
+  requestBatchApproval?: BatchApprovalRequester;
 }
 
 export interface CeciliaToolRuntime {
@@ -3127,6 +3135,9 @@ export function createCeciliaReadOnlyTools(
           }),
         }
       : {}),
+    ...(options.requestBatchApproval
+      ? createContactWriteTools(ctx, { requestBatchApproval: options.requestBatchApproval })
+      : {}),
   };
 }
 
@@ -3180,6 +3191,8 @@ export function summarizeToolResult(toolName: string, output: unknown): string {
       const label = String(obj.title || obj.url || '网页');
       return `已读取 ${label.length > 36 ? `${label.slice(0, 36)}…` : label}`;
     }
+    case CONTACT_WRITE_TOOL_NAME:
+      return summarizeContactWriteResult(output);
     default:
       return '已完成';
   }

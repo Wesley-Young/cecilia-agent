@@ -7,7 +7,7 @@
   "version": "1.3.0",
   "author": "Cecilia",
   "minCeciliaVersion": "0.29.4",
-  "permissions": ["chat:read", "contacts:read", "media:read", "network", "secrets", "storage"],
+  "permissions": ["chat:read", "contacts:read", "contacts:write", "media:read", "network", "secrets", "storage"],
   "main": "main.mjs",
   "renderer": "renderer.mjs",
   "styles": "styles.css",

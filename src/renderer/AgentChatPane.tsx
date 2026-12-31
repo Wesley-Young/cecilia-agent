@@ -1,6 +1,6 @@
 import type { Peer } from '@acidify/cecilia-plugin-sdk/model';
 import { getCeciliaSdk, type RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
-import { Avatar, Button, Card, Chip, PeerAvatar, Spinner, toast } from '@acidify/cecilia-plugin-sdk/ui';
+import { Avatar, Button, Card, Checkbox, Chip, PeerAvatar, Spinner, toast } from '@acidify/cecilia-plugin-sdk/ui';
 import {
   AlertCircle,
   ArrowDown,
@@ -31,11 +31,13 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
 
 import {
+  type AgentBatchApprovalItem,
   type AgentContextSnapshot,
   type AgentImageAttachment,
   type AgentMessage,
@@ -819,7 +821,271 @@ const UserFeedRow = memo(function UserFeedRow({
   );
 });
 
-const PermissionApprovalCard = memo(function PermissionApprovalCard({
+const BatchPermissionApprovalCard = memo(function BatchPermissionApprovalCard({
+  request,
+  isPrimaryCard,
+  onRespond,
+}: {
+  request: AgentPermissionRequest;
+  isPrimaryCard: boolean;
+  onRespond: (input: RespondPermissionInput) => Promise<void>;
+}) {
+  const batch = request.batch;
+  const items = batch?.items ?? [];
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(
+    () => new Set(items.filter((item) => item.defaultSelected !== false).map((item) => item.id)),
+  );
+  const [submittingId, setSubmittingId] = useState<string | null>(null);
+  const [showNotes, setShowNotes] = useState(false);
+
+  const sections = useMemo(() => {
+    const map = new Map<string, { section: string; sectionTitle: string; items: AgentBatchApprovalItem[] }>();
+    for (const item of items) {
+      const existing = map.get(item.section);
+      if (existing) {
+        existing.items.push(item);
+      } else {
+        map.set(item.section, {
+          section: item.section,
+          sectionTitle: item.sectionTitle,
+          items: [item],
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [items]);
+
+  const effectiveSelectedIds = useMemo(() => {
+    const active: string[] = [];
+    for (const item of items) {
+      if (!selectedIds.has(item.id)) continue;
+      if (item.dependsOnId && !selectedIds.has(item.dependsOnId)) continue;
+      active.push(item.id);
+    }
+    return active;
+  }, [items, selectedIds]);
+
+  const effectiveSet = useMemo(() => new Set(effectiveSelectedIds), [effectiveSelectedIds]);
+  const hasServerScope = useMemo(() => items.some((item) => item.scope === 'server'), [items]);
+  const allSelected = items.length > 0 && effectiveSelectedIds.length === items.length;
+
+  const toggleItem = (id: string, checked: boolean) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
+
+  const toggleSection = (sectionItems: readonly AgentBatchApprovalItem[]) => {
+    const selectable = sectionItems.filter((item) => !item.dependsOnId || selectedIds.has(item.dependsOnId));
+    if (selectable.length === 0) return;
+    const allInSectionSelected = selectable.every((item) => selectedIds.has(item.id));
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const item of selectable) {
+        if (allInSectionSelected) next.delete(item.id);
+        else next.add(item.id);
+      }
+      return next;
+    });
+  };
+
+  const toggleAll = () => {
+    if (allSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(items.map((item) => item.id)));
+    }
+  };
+
+  const submitApprove = async () => {
+    if (submittingId !== null || effectiveSelectedIds.length === 0) return;
+    setSubmittingId('approve-selected');
+    try {
+      await onRespond({
+        requestId: request.requestId,
+        optionId: 'approve-selected',
+        cancelled: false,
+        approvedItemIds: effectiveSelectedIds,
+      });
+    } catch {
+      setSubmittingId(null);
+    }
+  };
+
+  const submitReject = async () => {
+    if (submittingId !== null) return;
+    setSubmittingId('reject-all');
+    try {
+      await onRespond({
+        requestId: request.requestId,
+        optionId: 'reject-all',
+        cancelled: true,
+      });
+    } catch {
+      setSubmittingId(null);
+    }
+  };
+
+  const notes = batch?.notes ?? [];
+
+  return (
+    <Card variant="bubble" className="cag-perm-card cag-batch-card cag-anim-msg-enter">
+      <div className="cag-perm-head">
+        <ShieldAlert size={14} className="cag-perm-icon" aria-hidden="true" />
+        <Chip color="warning" variant="soft" size="sm">
+          待确认
+        </Chip>
+        <span className="cag-batch-scope">{hasServerScope ? '含 QQ 服务端变更' : '仅本地变更'}</span>
+      </div>
+      <div className="cag-perm-title">{request.title}</div>
+      {batch?.summary ? <div className="cag-batch-summary">{batch.summary}</div> : null}
+
+      {notes.length > 0 ? (
+        notes.length <= 2 ? (
+          <div className="cag-batch-notes">
+            {notes.map((note) => (
+              <div key={note} className="cag-batch-note-line">
+                {note}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="cag-perm-disclosure">
+            <button
+              type="button"
+              className="cag-perm-toggle"
+              aria-expanded={showNotes}
+              onClick={() => setShowNotes((v) => !v)}
+            >
+              <ChevronRight size={12} className={showNotes ? 'cag-chevron cag-chevron-open' : 'cag-chevron'} />
+              <span>预检说明 ({notes.length})</span>
+            </button>
+            <div className={showNotes ? 'cag-collapse cag-collapse-open' : 'cag-collapse'} aria-hidden={!showNotes}>
+              <div className="cag-collapse-inner">
+                <div className="cag-batch-notes">
+                  {notes.map((note) => (
+                    <div key={note} className="cag-batch-note-line">
+                      {note}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )
+      ) : null}
+
+      <div className="cag-batch-sections">
+        {sections.map((sec) => {
+          const secSelected = sec.items.filter((item) => effectiveSet.has(item.id)).length;
+          const selectable = sec.items.filter((item) => !item.dependsOnId || selectedIds.has(item.dependsOnId));
+          const allInSectionSelected = selectable.length > 0 && selectable.every((item) => selectedIds.has(item.id));
+          return (
+            <div key={sec.section} className="cag-batch-section">
+              <div className="cag-batch-section-head">
+                <span className="cag-batch-section-title">
+                  {sec.sectionTitle}
+                  <span className="cag-batch-section-count">
+                    {secSelected}/{sec.items.length}
+                  </span>
+                </span>
+                {sec.items.length > 1 ? (
+                  <button
+                    type="button"
+                    className="cag-batch-select-btn"
+                    disabled={submittingId !== null || selectable.length === 0}
+                    onClick={() => toggleSection(sec.items)}
+                  >
+                    {allInSectionSelected ? '全不选' : '全选'}
+                  </button>
+                ) : null}
+              </div>
+              <div className="cag-batch-items">
+                {sec.items.map((item) => {
+                  const depDisabled = Boolean(item.dependsOnId && !selectedIds.has(item.dependsOnId));
+                  const checked = !depDisabled && selectedIds.has(item.id);
+                  return (
+                    <div
+                      key={item.id}
+                      className={depDisabled ? 'cag-batch-item cag-batch-item-disabled' : 'cag-batch-item'}
+                    >
+                      <Checkbox
+                        isSelected={checked}
+                        isDisabled={depDisabled || submittingId !== null}
+                        onChange={(next) => toggleItem(item.id, next)}
+                        className="cag-batch-checkbox"
+                      />
+                      {item.peer ? (
+                        <PeerAvatar peer={item.peer} name={item.label} size="2xs" className="cag-batch-avatar" />
+                      ) : null}
+                      <div className="cag-batch-item-body">
+                        <div className="cag-batch-item-top">
+                          <span className="cag-batch-item-label">{item.label}</span>
+                          {item.meta ? <span className="cag-batch-item-meta">{item.meta}</span> : null}
+                        </div>
+                        {depDisabled ? (
+                          <div className="cag-batch-item-detail">需先勾选前置新建分组</div>
+                        ) : item.detail ? (
+                          <div
+                            className={
+                              item.destructive
+                                ? 'cag-batch-item-detail cag-batch-item-detail-danger'
+                                : 'cag-batch-item-detail'
+                            }
+                          >
+                            {item.detail}
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="cag-perm-actions cag-batch-actions">
+        <Button
+          variant={isPrimaryCard ? 'primary' : 'secondary'}
+          size="sm"
+          isPending={submittingId === 'approve-selected'}
+          isDisabled={
+            effectiveSelectedIds.length === 0 || (submittingId !== null && submittingId !== 'approve-selected')
+          }
+          onPress={() => void submitApprove()}
+        >
+          {`批准已选 (${effectiveSelectedIds.length}/${items.length})`}
+        </Button>
+        <Button
+          variant="danger-soft"
+          size="sm"
+          isPending={submittingId === 'reject-all'}
+          isDisabled={submittingId !== null && submittingId !== 'reject-all'}
+          onPress={() => void submitReject()}
+        >
+          全部拒绝
+        </Button>
+        {items.length > 1 ? (
+          <button
+            type="button"
+            className="cag-batch-select-btn cag-batch-toggle-all"
+            disabled={submittingId !== null}
+            onClick={toggleAll}
+          >
+            {allSelected ? '清空选择' : '全选'}
+          </button>
+        ) : null}
+      </div>
+    </Card>
+  );
+});
+
+const StandardPermissionApprovalCard = memo(function StandardPermissionApprovalCard({
   request,
   isPrimaryCard,
   onRespond,
@@ -908,6 +1174,21 @@ const PermissionApprovalCard = memo(function PermissionApprovalCard({
       </div>
     </Card>
   );
+});
+
+const PermissionApprovalCard = memo(function PermissionApprovalCard({
+  request,
+  isPrimaryCard,
+  onRespond,
+}: {
+  request: AgentPermissionRequest;
+  isPrimaryCard: boolean;
+  onRespond: (input: RespondPermissionInput) => Promise<void>;
+}) {
+  if (request.batch && request.batch.items.length > 0) {
+    return <BatchPermissionApprovalCard request={request} isPrimaryCard={isPrimaryCard} onRespond={onRespond} />;
+  }
+  return <StandardPermissionApprovalCard request={request} isPrimaryCard={isPrimaryCard} onRespond={onRespond} />;
 });
 
 const AssistantFeedRow = memo(function AssistantFeedRow({

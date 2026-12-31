@@ -156,6 +156,27 @@ export interface AgentPermissionOption {
   kind: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always';
 }
 
+export interface AgentBatchApprovalItem {
+  id: string;
+  section: string;
+  sectionTitle: string;
+  label: string;
+  detail?: string;
+  meta?: string;
+  peer?: Peer;
+  /** Optional prerequisite item ID; unchecking the prerequisite disables and skips this item. */
+  dependsOnId?: string;
+  scope?: 'server' | 'local';
+  destructive?: boolean;
+  defaultSelected?: boolean;
+}
+
+export interface AgentBatchApprovalSpec {
+  summary?: string;
+  notes?: string[];
+  items: AgentBatchApprovalItem[];
+}
+
 export interface AgentPermissionRequest {
   requestId: string;
   runId: string;
@@ -165,6 +186,8 @@ export interface AgentPermissionRequest {
   title: string;
   kind?: string;
   rawInput?: unknown;
+  /** When present, renders a fine-grained checklist allowing the user to approve a selected subset in one click. */
+  batch?: AgentBatchApprovalSpec;
   options: AgentPermissionOption[];
   createdAt: number;
 }
@@ -173,6 +196,8 @@ export interface RespondPermissionInput {
   requestId: string;
   optionId?: string;
   cancelled?: boolean;
+  /** Item IDs approved by the user when responding to a `batch` permission request. */
+  approvedItemIds?: string[];
 }
 
 export type AgentSessionTitleSource = 'default' | 'auto' | 'user';
