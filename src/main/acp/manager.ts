@@ -3,7 +3,7 @@ import type { MainExtensionContext } from '@acidify/cecilia-plugin-sdk/main';
 import type { AcpProviderConfig, FetchModelsOutput, ProviderConfig } from '../../types.ts';
 import { AcpClient } from './client.ts';
 import { CECILIA_MCP_SERVER_NAME, CeciliaMcpServer, type McpEndpointDescriptor } from './mcp-server.ts';
-import { type AcpMcpServer, extractModelsAndProbe } from './protocol.ts';
+import { type AcpContextUsageUpdate, type AcpMcpServer, extractModelsAndProbe } from './protocol.ts';
 
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const IDLE_DISPOSE_MS = 10 * 60 * 1000;
+const IDLE_DISPOSE_MS = 30 * 60 * 1000;
 
 interface PooledClientEntry {
   signature: string;
@@ -51,6 +51,7 @@ export interface AcpManagerOptions {
     remoteSessionId: string,
     info: { title?: string; updatedAt?: string },
   ) => void;
+  onUsageUpdate?: (providerId: string, remoteSessionId: string, usage: AcpContextUsageUpdate) => void;
 }
 
 /**
@@ -59,6 +60,7 @@ export interface AcpManagerOptions {
 export class AcpManager {
   private readonly ctx: MainExtensionContext;
   private readonly onSessionInfoUpdate?: AcpManagerOptions['onSessionInfoUpdate'];
+  private readonly onUsageUpdate?: AcpManagerOptions['onUsageUpdate'];
   readonly mcpServer: CeciliaMcpServer;
   private readonly pool = new Map<string, PooledClientEntry>();
   private readonly connecting = new Map<string, Promise<PooledClientEntry>>();
@@ -66,6 +68,7 @@ export class AcpManager {
   constructor(ctx: MainExtensionContext, options: AcpManagerOptions = {}) {
     this.ctx = ctx;
     this.onSessionInfoUpdate = options.onSessionInfoUpdate;
+    this.onUsageUpdate = options.onUsageUpdate;
     this.mcpServer = new CeciliaMcpServer(ctx);
   }
 
@@ -148,6 +151,9 @@ export class AcpManager {
           logger: this.ctx.logger,
           onSessionInfoUpdate: (remoteSessionId, info) => {
             this.onSessionInfoUpdate?.(provider.id, remoteSessionId, info);
+          },
+          onUsageUpdate: (remoteSessionId, usage) => {
+            this.onUsageUpdate?.(provider.id, remoteSessionId, usage);
           },
           onExit: () => {
             const current = this.pool.get(provider.id);

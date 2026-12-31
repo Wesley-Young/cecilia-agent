@@ -10,7 +10,7 @@ import {
   summarizeToolResult,
 } from '../tools.ts';
 
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -18,6 +18,9 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MCP_SERVER_NAME = 'cecilia';
 const MCP_SERVER_VERSION = '1.2.0';
 const DEFAULT_MCP_PROTOCOL_VERSION = '2025-03-26';
+const DEFAULT_MCP_PORT = 48_321;
+const MCP_PORT_STORAGE_KEY = 'acp.mcpPort';
+const MCP_TOKEN_SEED_SECRET_KEY = 'acp.mcpTokenSeed';
 
 export const CECILIA_MCP_SERVER_NAME = MCP_SERVER_NAME;
 
@@ -212,8 +215,34 @@ function writeJson(res: ServerResponse, status: number, payload: unknown, extraH
   res.end(body);
 }
 
+function isValidLoopbackPort(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1024 && value <= 65_535;
+}
+
+function listenLoopback(server: Server, port: number): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const onError = (err: NodeJS.ErrnoException) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      const addr = server.address() as AddressInfo | null;
+      if (!addr || typeof addr.port !== 'number') {
+        server.close();
+        reject(new Error('无法启动本地 MCP 服务端口'));
+        return;
+      }
+      resolve(addr.port);
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, '127.0.0.1');
+  });
+}
+
 /**
- * Hosts an in-process loopback-only Streamable HTTP MCP server exposing Cecilia's read-only tools to local ACP
+ * Hosts an in-process loopback-only Streamable HTTP MCP server exposing Cecilia's tools to local ACP
  * harnesses (`agy acp` supports `mcpCapabilities.http: true` natively; stdio-only harnesses connect via `mcp-bridge`).
  */
 export class CeciliaMcpServer {
@@ -222,9 +251,38 @@ export class CeciliaMcpServer {
   private server: Server | null = null;
   private port: number | null = null;
   private starting: Promise<number> | null = null;
+  private tokenSeed: string | null = null;
+  private tokenSeedPromise: Promise<string> | null = null;
 
   constructor(ctx: MainExtensionContext) {
     this.ctx = ctx;
+  }
+
+  private async ensureTokenSeed(): Promise<string> {
+    if (this.tokenSeed) return this.tokenSeed;
+    if (this.tokenSeedPromise) return this.tokenSeedPromise;
+
+    this.tokenSeedPromise = (async () => {
+      try {
+        const stored = await this.ctx.secrets.get(MCP_TOKEN_SEED_SECRET_KEY);
+        if (stored && stored.length >= 32) {
+          this.tokenSeed = stored;
+          return stored;
+        }
+        const created = randomBytes(32).toString('hex');
+        await this.ctx.secrets.set(MCP_TOKEN_SEED_SECRET_KEY, created).catch(() => undefined);
+        this.tokenSeed = created;
+        return created;
+      } catch {
+        const fallback = randomBytes(32).toString('hex');
+        this.tokenSeed = fallback;
+        return fallback;
+      } finally {
+        this.tokenSeedPromise = null;
+      }
+    })();
+
+    return this.tokenSeedPromise;
   }
 
   async ensureStarted(): Promise<number> {
@@ -235,7 +293,7 @@ export class CeciliaMcpServer {
       return this.starting;
     }
 
-    this.starting = new Promise<number>((resolve, reject) => {
+    this.starting = (async () => {
       const server = createServer((req, res) => {
         void this.handleHttpRequest(req, res).catch((error) => {
           this.ctx.logger.warn('Cecilia MCP HTTP handler error', error);
@@ -251,33 +309,41 @@ export class CeciliaMcpServer {
         });
       });
 
-      server.on('error', (err) => {
-        this.starting = null;
-        reject(err);
-      });
+      const savedPort = await this.ctx.storage.global.get<number>(MCP_PORT_STORAGE_KEY).catch(() => undefined);
+      const preferredPort = isValidLoopbackPort(savedPort) ? savedPort : DEFAULT_MCP_PORT;
 
-      server.listen(0, '127.0.0.1', () => {
-        const addr = server.address() as AddressInfo | null;
-        if (!addr || typeof addr.port !== 'number') {
-          this.starting = null;
+      let boundPort: number;
+      try {
+        boundPort = await listenLoopback(server, preferredPort);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'EADDRINUSE' || code === 'EACCES') {
+          this.ctx.logger.debug(`Preferred MCP port ${preferredPort} unavailable (${code}), falling back to ephemeral`);
+          boundPort = await listenLoopback(server, 0);
+        } else {
           server.close();
-          reject(new Error('无法启动本地 MCP 服务端口'));
-          return;
+          throw err;
         }
-        this.server = server;
-        this.port = addr.port;
-        this.starting = null;
-        this.ctx.logger.debug(`Cecilia local MCP server listening on 127.0.0.1:${addr.port}`);
-        resolve(addr.port);
-      });
+      }
+
+      this.server = server;
+      this.port = boundPort;
+      if (boundPort !== savedPort) {
+        void this.ctx.storage.global.set(MCP_PORT_STORAGE_KEY, boundPort).catch(() => undefined);
+      }
+      this.ctx.logger.debug(`Cecilia local MCP server listening on 127.0.0.1:${boundPort}`);
+      return boundPort;
+    })().finally(() => {
+      this.starting = null;
     });
 
     return this.starting;
   }
 
   async upsertScope(scopeKey: string, config: McpSessionScopeConfig): Promise<McpEndpointDescriptor> {
-    const port = await this.ensureStarted();
-    const existing = this.scopes.get(scopeKey);
+    const [port, seed] = await Promise.all([this.ensureStarted(), this.ensureTokenSeed()]);
+    const scopeId = scopeKey.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const existing = this.scopes.get(scopeId);
     if (existing) {
       existing.config = config;
       if (config.runtime) {
@@ -290,8 +356,7 @@ export class CeciliaMcpServer {
       };
     }
 
-    const scopeId = scopeKey.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const token = randomBytes(32).toString('hex');
+    const token = createHmac('sha256', seed).update(scopeId).digest('hex');
     const runtime = config.runtime ?? createCeciliaToolRuntime(this.ctx, config.boundPeer);
     this.scopes.set(scopeId, {
       scopeId,

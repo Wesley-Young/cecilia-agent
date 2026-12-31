@@ -28,6 +28,7 @@ import type { AcpClient } from './acp/client.ts';
 import { AcpManager } from './acp/manager.ts';
 import {
   type AcpContentBlock,
+  type AcpContextUsageUpdate,
   type AcpRequestPermissionParams,
   type AcpRequestPermissionResult,
   type AcpSessionInfoResult,
@@ -688,6 +689,47 @@ export class AgentRunner {
         if (!ceciliaSessionId) return;
         void this.applyAutoTitle(ceciliaSessionId, info.title);
       },
+      onUsageUpdate: (providerId, remoteSessionId, usage) => {
+        const ceciliaSessionId = this.remoteToCeciliaSession.get(`${providerId}:${remoteSessionId}`);
+        if (!ceciliaSessionId) return;
+        void this.applyAcpUsageUpdate(ceciliaSessionId, usage);
+      },
+    });
+  }
+
+  private async applyAcpUsageUpdate(sessionId: string, usage: AcpContextUsageUpdate): Promise<void> {
+    const live = this.liveBySession.get(sessionId);
+    const session = live ? live.session : await this.store.getSession(sessionId);
+    if (!session) return;
+
+    const prev = session.context;
+    const next: AgentContextSnapshot = {
+      usedTokens: usage.used,
+      limitTokens: usage.size,
+      source: 'acp',
+      ...(usage.cost ? { cost: { ...usage.cost } } : prev?.source === 'acp' && prev.cost ? { cost: prev.cost } : {}),
+    };
+
+    if (
+      prev &&
+      prev.source === 'acp' &&
+      prev.usedTokens === next.usedTokens &&
+      prev.limitTokens === next.limitTokens &&
+      prev.cost?.amount === next.cost?.amount &&
+      prev.cost?.currency === next.cost?.currency
+    ) {
+      return;
+    }
+
+    session.context = next;
+    if (!live) {
+      await this.store.saveSession(stripTransientFields(session));
+    }
+    this.emit({
+      type: 'run:context',
+      runId: live?.runId ?? '',
+      sessionId,
+      context: { ...next },
     });
   }
 
@@ -1305,6 +1347,7 @@ export class AgentRunner {
     emitContext({
       usedTokens: beforeTokens,
       limitTokens: CONTEXT_COMPACT_THRESHOLD,
+      source: 'local',
       compacting: true,
       compactionCount: session.context?.compactionCount,
       lastCompactedAt: session.context?.lastCompactedAt,
@@ -1357,6 +1400,7 @@ export class AgentRunner {
       emitContext({
         usedTokens: afterTokens,
         limitTokens: CONTEXT_COMPACT_THRESHOLD,
+        source: 'local',
         compacting: false,
         compactionCount: (session.context?.compactionCount ?? 0) + 1,
         lastCompactedAt: now,
@@ -1369,6 +1413,7 @@ export class AgentRunner {
       emitContext({
         usedTokens: beforeTokens,
         limitTokens: CONTEXT_COMPACT_THRESHOLD,
+        source: 'local',
         compacting: false,
         compactionCount: session.context?.compactionCount,
         lastCompactedAt: session.context?.lastCompactedAt,
@@ -1469,6 +1514,7 @@ export class AgentRunner {
       const next: AgentContextSnapshot = {
         usedTokens: patch.usedTokens ?? prev?.usedTokens ?? 0,
         limitTokens: CONTEXT_COMPACT_THRESHOLD,
+        source: 'local',
         compacting: patch.compacting ?? false,
         compactionCount: patch.compactionCount ?? prev?.compactionCount,
         lastCompactedAt: patch.lastCompactedAt ?? prev?.lastCompactedAt,
@@ -2070,12 +2116,14 @@ export class AgentRunner {
       let remoteSessionId: string | undefined;
       let acpSessionInfo: AcpSessionInfoResult | undefined;
       let isFreshRemoteSession = false;
+      let wasLoadedSession = false;
 
       const binding = session.acpBinding;
       const canReuseBinding =
         !isRegenerate && Boolean(binding && binding.providerId === provider.id && binding.cwd === cwd);
 
       if (canReuseBinding && binding) {
+        this.remoteToCeciliaSession.set(`${provider.id}:${binding.remoteSessionId}`, session.id);
         if (this.isRemoteSessionKnown(client, binding.remoteSessionId)) {
           remoteSessionId = binding.remoteSessionId;
         } else if (client.supportsLoadSession || client.supportsResumeSession) {
@@ -2089,6 +2137,7 @@ export class AgentRunner {
               controller.signal,
             );
             remoteSessionId = acpSessionInfo.sessionId;
+            wasLoadedSession = true;
             this.markRemoteSessionKnown(client, remoteSessionId);
           } catch (error) {
             this.ctx.logger.debug(`ACP session load failed, starting fresh session: ${formatError(error)}`);
@@ -2112,6 +2161,15 @@ export class AgentRunner {
           remoteSessionId,
           cwd,
         };
+      }
+
+      const activeRemoteId = remoteSessionId;
+      this.remoteToCeciliaSession.set(`${provider.id}:${activeRemoteId}`, session.id);
+      const previousModelId = this.remoteSessionModels.get(activeRemoteId);
+      const modelSwitched = !isFreshRemoteSession && Boolean(previousModelId && modelId && previousModelId !== modelId);
+      const initialUsage = client.getLatestUsage(activeRemoteId);
+      if (initialUsage) {
+        await this.applyAcpUsageUpdate(session.id, initialUsage);
       }
 
       await this.applyAcpSessionConfig({
@@ -2140,6 +2198,12 @@ export class AgentRunner {
       const promptBlocks: AcpContentBlock[] = [];
       if (isFreshRemoteSession && !client.supportsAntigravitySystemPromptAppend) {
         promptBlocks.push({ type: 'text', text: `[系统指令]\n${system}` });
+      }
+      if (!isFreshRemoteSession && (wasLoadedSession || modelSwitched)) {
+        promptBlocks.push({
+          type: 'text',
+          text: '[环境提示：调用 Cecilia MCP 工具时，请务必使用当前系统工具定义（<mcp_servers>）中声明的最新 ServerName，不要沿用历史消息中可能已过期的旧服务器后缀。]',
+        });
       }
       if (isFreshRemoteSession && priorHistory.length > 0) {
         const { summary: activeSummary, messages: effectiveHistory } = resolveEffectiveHistory(priorHistory, session);
@@ -2339,8 +2403,6 @@ export class AgentRunner {
         });
       };
 
-      const activeRemoteId = remoteSessionId;
-      this.remoteToCeciliaSession.set(`${provider.id}:${activeRemoteId}`, session.id);
       const detachHandlers = client.setSessionHandlers(activeRemoteId, {
         onUpdate: handleUpdate,
         onPermissionRequest: handlePermissionRequest,
