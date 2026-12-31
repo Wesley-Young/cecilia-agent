@@ -63,17 +63,26 @@ class AgentWorkspaceStore {
 
     const offEvent = ctx.rpc.onEvent<AgentStreamEvent>('agent:event', (event) => {
       if (event.type === 'session:updated') {
+        const activeSession =
+          this.snapshot.activeSession && this.snapshot.activeSession.id === event.session.id
+            ? {
+                ...this.snapshot.activeSession,
+                title: event.session.title,
+                updatedAt: event.session.updatedAt,
+                messageCount: event.session.messageCount,
+              }
+            : this.snapshot.activeSession;
         if (event.session.scope === 'global') {
           const without = this.snapshot.globalSessions.filter((item) => item.id !== event.session.id);
           const globalSessions = [event.session, ...without].sort((a, b) => b.updatedAt - a.updatedAt);
-          this.update({ globalSessions });
+          this.update({ globalSessions, activeSession });
         } else if (event.session.scope === 'chat') {
           const without = this.snapshot.chatSessions.filter((item) => item.id !== event.session.id);
           const chatSessions =
             event.session.messageCount > 0
               ? [event.session, ...without].sort((a, b) => b.updatedAt - a.updatedAt)
               : without;
-          this.update({ chatSessions });
+          this.update({ chatSessions, activeSession });
         }
       } else if (event.type === 'session:deleted') {
         const globalSessions = this.snapshot.globalSessions.filter((item) => item.id !== event.sessionId);
@@ -196,6 +205,28 @@ class AgentWorkspaceStore {
     const enterDirection: -1 | 0 | 1 = this.snapshot.activeSession ? -1 : 0;
     this.update({ activeSession: created, enterDirection });
     return created;
+  }
+
+  async renameSession(id: string, title: string): Promise<AgentSessionSummary | null> {
+    if (!this.ctx) return null;
+    const trimmed = title.trim();
+    if (!trimmed) return null;
+    const summary = await this.ctx.rpc.mutate<AgentSessionSummary>('sessions.rename', { id, title: trimmed });
+    if (this.snapshot.activeSession?.id === id) {
+      this.update({
+        activeSession: {
+          ...this.snapshot.activeSession,
+          title: summary.title,
+          updatedAt: summary.updatedAt,
+        },
+      });
+    }
+    return summary;
+  }
+
+  async fetchSession(id: string): Promise<AgentSession | null> {
+    if (!this.ctx) return null;
+    return this.ctx.rpc.query<AgentSession | null>('sessions.get', { id });
   }
 
   async deleteSession(id: string): Promise<void> {

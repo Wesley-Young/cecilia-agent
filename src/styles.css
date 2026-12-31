@@ -45,6 +45,70 @@
   color: var(--muted);
 }
 
+.cag-sidebar-search-wrap {
+  flex-shrink: 0;
+  padding: 0 10px 8px;
+}
+
+.cag-sidebar-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 9px;
+  background: var(--default);
+  box-shadow: inset 0 0 0 1px transparent;
+  transition:
+    background-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.cag-sidebar-search:focus-within {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--separator);
+}
+
+.cag-sidebar-search-icon {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.cag-sidebar-search-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--foreground);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+}
+
+.cag-sidebar-search-input::placeholder {
+  color: var(--muted);
+}
+
+.cag-sidebar-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.cag-sidebar-search-clear:hover {
+  background: var(--default-hover);
+  color: var(--foreground);
+}
+
 .cag-session-list {
   position: relative;
   flex: 1;

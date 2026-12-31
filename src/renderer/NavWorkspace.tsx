@@ -1,10 +1,34 @@
-import { getCeciliaSdk, type RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
-import { AlertDialog, Button, Spinner, Tooltip } from '@acidify/cecilia-plugin-sdk/ui';
-import { ArrowUpRight, ChevronRight, MessageSquare, MessagesSquare, Plus, Trash2 } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createSearchIndex, getCeciliaSdk, type RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
+import {
+  AlertDialog,
+  Button,
+  ContextMenu,
+  Dialog,
+  type PluginContextMenuItem,
+  type PluginContextMenuPosition,
+  Spinner,
+  TextField,
+  Tooltip,
+  toast,
+} from '@acidify/cecilia-plugin-sdk/ui';
+import {
+  ArrowUpRight,
+  ChevronRight,
+  Copy,
+  Download,
+  MessageSquare,
+  MessagesSquare,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { type MouseEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
-import type { AgentSessionSummary } from '../types.ts';
+import type { AgentSession, AgentSessionSummary } from '../types.ts';
 import { AgentChatPane, type AgentChatStarter } from './AgentChatPane.tsx';
+import { buildExportFilename, downloadMarkdownFile, formatSessionAsMarkdown } from './export-markdown.ts';
 import { ModelPicker } from './ModelPicker.tsx';
 import { consumePendingPrompt, subscribePendingPrompts, useAgentState } from './state.ts';
 import { useWorkspaceStore, workspaceStore } from './workspace-store.ts';
@@ -36,18 +60,36 @@ function formatRelativeTime(timestampMs: number): string {
   return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
+function exportSessionToFile(session: AgentSession): void {
+  const markdown = formatSessionAsMarkdown(session);
+  downloadMarkdownFile(buildExportFilename(session.title), markdown);
+  toast('已导出 Markdown');
+}
+
+async function copySessionAsMarkdown(session: AgentSession): Promise<void> {
+  const markdown = formatSessionAsMarkdown(session);
+  try {
+    await getCeciliaSdk().clipboard.writeText(markdown);
+    toast('已复制 Markdown');
+  } catch {
+    toast.danger('复制失败');
+  }
+}
+
 function SessionRow({
   item,
   active,
   rowRef,
   onSelect,
   onDelete,
+  onContextMenu,
 }: {
   item: AgentSessionSummary;
   active: boolean;
   rowRef: (el: HTMLDivElement | null) => void;
   onSelect: () => void;
   onDelete: () => void;
+  onContextMenu: (event: MouseEvent<HTMLDivElement>) => void;
 }) {
   return (
     <div
@@ -55,6 +97,7 @@ function SessionRow({
       className={
         active ? 'cag-session-item cag-session-item-active cag-press-scale' : 'cag-session-item cag-press-scale'
       }
+      onContextMenu={onContextMenu}
     >
       <button type="button" className="cag-session-select" onClick={onSelect}>
         {item.scope === 'chat' ? (
@@ -76,7 +119,15 @@ function SessionRow({
 
 export function NavWorkspaceSidebar() {
   const { globalSessions, chatSessions, activeSession, loadingList } = useWorkspaceStore();
+  const [searchQuery, setSearchQuery] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<AgentSessionSummary | null>(null);
+  const [renameTarget, setRenameTarget] = useState<AgentSessionSummary | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renaming, setRenaming] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{
+    item: AgentSessionSummary;
+    at: PluginContextMenuPosition;
+  } | null>(null);
   const [chatSectionOpen, setChatSectionOpen] = useState(true);
 
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -87,16 +138,48 @@ export function NavWorkspaceSidebar() {
     workspaceStore.ensureLoaded();
   }, []);
 
-  const activeId = activeSession?.id;
-  const isActiveHiddenInCollapsedChat = Boolean(
-    !chatSectionOpen && activeId && chatSessions.some((item) => item.id === activeId),
+  const globalMatcher = useMemo(
+    () =>
+      createSearchIndex(globalSessions, (item) => ({
+        names: [item.title, item.peerTitle ?? ''].filter(Boolean),
+        number: item.peer?.uin,
+      })),
+    [globalSessions],
   );
-  const layoutSignature = `${globalSessions.map((s) => s.id).join(',')}|${chatSessions.map((s) => s.id).join(',')}|${chatSectionOpen}`;
+
+  const chatMatcher = useMemo(
+    () =>
+      createSearchIndex(chatSessions, (item) => ({
+        names: [item.title, item.peerTitle ?? ''].filter(Boolean),
+        number: item.peer?.uin,
+      })),
+    [chatSessions],
+  );
+
+  const trimmedQuery = searchQuery.trim();
+  const filteredGlobalSessions = useMemo(
+    () => (trimmedQuery ? globalMatcher.search(trimmedQuery) : globalSessions),
+    [trimmedQuery, globalMatcher, globalSessions],
+  );
+  const filteredChatSessions = useMemo(
+    () => (trimmedQuery ? chatMatcher.search(trimmedQuery) : chatSessions),
+    [trimmedQuery, chatMatcher, chatSessions],
+  );
+
+  const effectiveChatOpen = trimmedQuery ? true : chatSectionOpen;
+
+  const activeId = activeSession?.id;
+  const isActiveVisible = Boolean(
+    activeId &&
+      (filteredGlobalSessions.some((item) => item.id === activeId) ||
+        (effectiveChatOpen && filteredChatSessions.some((item) => item.id === activeId))),
+  );
+  const layoutSignature = `${filteredGlobalSessions.map((s) => s.id).join(',')}|${filteredChatSessions.map((s) => s.id).join(',')}|${effectiveChatOpen}`;
 
   // Measure active row position relative to `.cag-session-list` to slide the spring selection pill like Cecilia's sidebar.
   useLayoutEffect(() => {
     void layoutSignature;
-    if (!activeId || isActiveHiddenInCollapsedChat) {
+    if (!activeId || !isActiveVisible) {
       setIndicator(undefined);
       return;
     }
@@ -119,7 +202,7 @@ export function NavWorkspaceSidebar() {
       height,
       animate: prev !== undefined,
     }));
-  }, [activeId, isActiveHiddenInCollapsedChat, layoutSignature]);
+  }, [activeId, isActiveVisible, layoutSignature]);
 
   const confirmDelete = async () => {
     if (!deleteTarget) return;
@@ -128,7 +211,94 @@ export function NavWorkspaceSidebar() {
     await workspaceStore.deleteSession(targetId);
   };
 
+  const openRenameDialog = (item: AgentSessionSummary) => {
+    setRenameTarget(item);
+    setRenameDraft(item.title);
+  };
+
+  const handleConfirmRename = async () => {
+    if (!renameTarget || renaming) return;
+    const trimmed = renameDraft.trim();
+    if (!trimmed) return;
+    setRenaming(true);
+    try {
+      await workspaceStore.renameSession(renameTarget.id, trimmed);
+      setRenameTarget(null);
+    } catch (error) {
+      toast.danger(error instanceof Error ? error.message : '重命名失败');
+    } finally {
+      setRenaming(false);
+    }
+  };
+
+  const handleExportSessionById = async (id: string, mode: 'download' | 'copy') => {
+    try {
+      const full = activeSession?.id === id ? activeSession : await workspaceStore.fetchSession(id);
+      if (!full || full.messages.length === 0) {
+        toast('该对话暂无可导出的消息');
+        return;
+      }
+      if (mode === 'download') {
+        exportSessionToFile(full);
+      } else {
+        await copySessionAsMarkdown(full);
+      }
+    } catch (error) {
+      toast.danger(error instanceof Error ? error.message : '导出失败');
+    }
+  };
+
+  const openSessionContextMenu = (item: AgentSessionSummary, event: MouseEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setContextMenu({
+      item,
+      at: { x: event.clientX, y: event.clientY },
+    });
+  };
+
+  const contextMenuItems: PluginContextMenuItem[] = [];
+  if (contextMenu) {
+    const { item } = contextMenu;
+    if (item.scope === 'global') {
+      contextMenuItems.push({
+        id: 'rename',
+        label: '重命名',
+        icon: <Pencil size={14} />,
+        onAction: () => openRenameDialog(item),
+      });
+    }
+    if (item.messageCount > 0) {
+      contextMenuItems.push(
+        {
+          id: 'copy-md',
+          label: '复制 Markdown',
+          icon: <Copy size={14} />,
+          onAction: () => void handleExportSessionById(item.id, 'copy'),
+        },
+        {
+          id: 'export-md',
+          label: '导出 Markdown',
+          icon: <Download size={14} />,
+          onAction: () => void handleExportSessionById(item.id, 'download'),
+        },
+      );
+    }
+    if (contextMenuItems.length > 0) {
+      contextMenuItems.push({ type: 'separator', id: 'sep-delete' });
+    }
+    contextMenuItems.push({
+      id: 'delete',
+      label: '删除',
+      icon: <Trash2 size={14} />,
+      variant: 'danger',
+      onAction: () => setDeleteTarget(item),
+    });
+  }
+
   const onEmptyGlobalSession = activeSession?.scope === 'global' && activeSession.messages.length === 0;
+  const hasAnySessions = globalSessions.length > 0 || chatSessions.length > 0;
+  const noSearchMatches =
+    Boolean(trimmedQuery) && filteredGlobalSessions.length === 0 && filteredChatSessions.length === 0;
 
   return (
     <div className="cag-nav-sidebar">
@@ -146,6 +316,32 @@ export function NavWorkspaceSidebar() {
         </Button>
       </div>
 
+      {hasAnySessions ? (
+        <div className="cag-sidebar-search-wrap">
+          <div className="cag-sidebar-search">
+            <Search size={13} className="cag-sidebar-search-icon" aria-hidden="true" />
+            <input
+              type="text"
+              className="cag-sidebar-search-input"
+              value={searchQuery}
+              placeholder="搜索对话"
+              aria-label="搜索对话"
+              onChange={(event) => setSearchQuery(event.target.value)}
+            />
+            {searchQuery ? (
+              <button
+                type="button"
+                className="cag-sidebar-search-clear"
+                aria-label="清除搜索"
+                onClick={() => setSearchQuery('')}
+              >
+                <X size={12} />
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
       <div ref={listRef} className="cag-session-list">
         {indicator ? (
           <span
@@ -161,12 +357,16 @@ export function NavWorkspaceSidebar() {
           <div className="cag-center-state">
             <Spinner size="sm" />
           </div>
+        ) : noSearchMatches ? (
+          <div className="cag-sidebar-empty">无匹配对话</div>
         ) : (
           <>
-            {globalSessions.length === 0 ? (
-              <div className="cag-sidebar-empty">暂无对话</div>
+            {filteredGlobalSessions.length === 0 ? (
+              trimmedQuery ? null : (
+                <div className="cag-sidebar-empty">暂无对话</div>
+              )
             ) : (
-              globalSessions.map((item) => (
+              filteredGlobalSessions.map((item) => (
                 <SessionRow
                   key={item.id}
                   item={item}
@@ -176,31 +376,32 @@ export function NavWorkspaceSidebar() {
                   }}
                   onSelect={() => void workspaceStore.selectSession(item.id)}
                   onDelete={() => setDeleteTarget(item)}
+                  onContextMenu={(event) => openSessionContextMenu(item, event)}
                 />
               ))
             )}
 
-            {chatSessions.length > 0 ? (
+            {filteredChatSessions.length > 0 ? (
               <div className="cag-sidebar-group">
                 <button
                   type="button"
                   className="cag-sidebar-group-toggle"
-                  aria-expanded={chatSectionOpen}
+                  aria-expanded={effectiveChatOpen}
                   onClick={() => setChatSectionOpen((v) => !v)}
                 >
                   <ChevronRight
                     size={12}
-                    className={chatSectionOpen ? 'cag-chevron cag-chevron-open' : 'cag-chevron'}
+                    className={effectiveChatOpen ? 'cag-chevron cag-chevron-open' : 'cag-chevron'}
                   />
                   <span>Copilot</span>
                 </button>
                 <div
-                  className={chatSectionOpen ? 'cag-collapse cag-collapse-open' : 'cag-collapse'}
-                  aria-hidden={!chatSectionOpen}
+                  className={effectiveChatOpen ? 'cag-collapse cag-collapse-open' : 'cag-collapse'}
+                  aria-hidden={!effectiveChatOpen}
                 >
                   <div className="cag-collapse-inner">
                     <div className="cag-sidebar-group-list">
-                      {chatSessions.map((item) => (
+                      {filteredChatSessions.map((item) => (
                         <SessionRow
                           key={item.id}
                           item={item}
@@ -210,6 +411,7 @@ export function NavWorkspaceSidebar() {
                           }}
                           onSelect={() => void workspaceStore.selectSession(item.id)}
                           onDelete={() => setDeleteTarget(item)}
+                          onContextMenu={(event) => openSessionContextMenu(item, event)}
                         />
                       ))}
                     </div>
@@ -220,6 +422,49 @@ export function NavWorkspaceSidebar() {
           </>
         )}
       </div>
+
+      <ContextMenu
+        at={contextMenu?.at}
+        onClose={() => setContextMenu(null)}
+        items={contextMenuItems}
+        aria-label="对话操作"
+      />
+
+      <Dialog
+        isOpen={Boolean(renameTarget)}
+        onClose={() => setRenameTarget(null)}
+        title="重命名对话"
+        footer={
+          <div className="cag-dialog-footer">
+            <Button variant="secondary" size="sm" onPress={() => setRenameTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              isPending={renaming}
+              isDisabled={!renameDraft.trim()}
+              onPress={() => void handleConfirmRename()}
+            >
+              保存
+            </Button>
+          </div>
+        }
+      >
+        <TextField
+          label="标题"
+          value={renameDraft}
+          onChange={setRenameDraft}
+          maxLength={60}
+          autoFocus
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && renameDraft.trim()) {
+              event.preventDefault();
+              void handleConfirmRename();
+            }
+          }}
+        />
+      </Dialog>
 
       <AlertDialog
         isOpen={Boolean(deleteTarget)}
@@ -263,6 +508,7 @@ export function NavWorkspaceMain({ ctx }: { ctx: RendererExtensionContext }) {
   }, []);
 
   const boundPeer = activeSession?.scope === 'chat' ? activeSession.peer : undefined;
+  const canExport = Boolean(activeSession && activeSession.messages.length > 0);
   const titleMotionClass =
     enterDirection < 0
       ? 'cag-main-title-wrap cag-anim-title-down'
@@ -295,6 +541,19 @@ export function NavWorkspaceMain({ ctx }: { ctx: RendererExtensionContext }) {
           ) : null}
         </div>
         <div className="cag-main-header-right app-no-drag">
+          {canExport && activeSession ? (
+            <Tooltip content="导出 Markdown" placement="bottom">
+              <Button
+                variant="ghost"
+                size="sm"
+                isIconOnly
+                aria-label="导出 Markdown"
+                onPress={() => exportSessionToFile(activeSession)}
+              >
+                <Download size={14} />
+              </Button>
+            </Tooltip>
+          ) : null}
           <ModelPicker
             state={state}
             onSelect={(providerId, modelId) => workspaceStore.setGlobalModel(providerId, modelId)}
