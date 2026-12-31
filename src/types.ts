@@ -42,9 +42,14 @@ export interface AgentStateSnapshot {
 }
 
 export interface AgentImageAttachment {
-  kind: 'image' | 'url';
+  kind: 'image' | 'url' | 'inline' | 'local';
   fileId?: string;
   url?: string;
+  /** Transient base64 data URL submitted from renderer (`kind: 'inline'`); persisted by main as `kind: 'local'`. */
+  dataUrl?: string;
+  /** Persisted attachment filename inside the session's attachment folder (`kind: 'local'`). */
+  localId?: string;
+  mimeType?: string;
   label?: string;
 }
 

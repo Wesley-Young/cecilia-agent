@@ -21,7 +21,7 @@ import {
   type RunAgentOutput,
 } from '../types.ts';
 import { createLanguageModel } from './providers.ts';
-import { type AgentStore, toSessionSummary } from './store.ts';
+import { type AgentStore, decodeInlineImageDataUrl, toSessionSummary } from './store.ts';
 import { createCeciliaReadOnlyTools, createCeciliaToolRuntime, summarizeToolResult } from './tools.ts';
 
 import { randomUUID } from 'node:crypto';
@@ -361,6 +361,8 @@ function resolveEffectiveHistory(
 
 async function buildCurrentUserMessage(
   ctx: MainExtensionContext,
+  store: AgentStore,
+  sessionId: string,
   currentUserMessage: AgentMessage,
   abortSignal: AbortSignal,
   selectedContextBlock?: string | null,
@@ -376,6 +378,40 @@ async function buildCurrentUserMessage(
     [{ type: 'text', text: formattedText }];
 
   for (const attachment of attachments) {
+    if (attachment.kind === 'local' && attachment.localId) {
+      try {
+        const stored = await store.readSessionAttachment(sessionId, attachment.localId);
+        contentParts.push({
+          type: 'image',
+          image: stored.data,
+          mediaType: stored.mimeType,
+        });
+      } catch (error) {
+        contentParts.push({
+          type: 'text',
+          text: `[附带图片读取失败: ${formatError(error)}]`,
+        });
+      }
+      continue;
+    }
+
+    if (attachment.kind === 'inline' && attachment.dataUrl) {
+      try {
+        const decoded = decodeInlineImageDataUrl(attachment.dataUrl);
+        contentParts.push({
+          type: 'image',
+          image: decoded.data,
+          mediaType: decoded.mimeType,
+        });
+      } catch (error) {
+        contentParts.push({
+          type: 'text',
+          text: `[附带图片读取失败: ${formatError(error)}]`,
+        });
+      }
+      continue;
+    }
+
     const target = toMediaTarget(attachment);
     if (!target) continue;
     try {
@@ -602,12 +638,25 @@ export class AgentRunner {
           }
         : undefined;
 
+    let persistedAttachments: AgentImageAttachment[] | undefined;
+    if (input.attachments && input.attachments.length > 0) {
+      persistedAttachments = [];
+      for (const att of input.attachments) {
+        if (att.kind === 'inline' && att.dataUrl) {
+          const saved = await this.store.saveSessionAttachment(session.id, att.dataUrl, att.label);
+          persistedAttachments.push(saved);
+        } else {
+          persistedAttachments.push(att);
+        }
+      }
+    }
+
     const now = Date.now();
     const userMessage: AgentMessage = {
       id: `msg-${randomUUID().slice(0, 10)}`,
       role: 'user',
       text: prompt,
-      attachments: input.attachments?.length ? input.attachments : undefined,
+      attachments: persistedAttachments && persistedAttachments.length > 0 ? persistedAttachments : undefined,
       selectedMessages: normalizedSelected && normalizedSelected.messageIds.length > 0 ? normalizedSelected : undefined,
       createdAt: now,
     };
@@ -1051,6 +1100,8 @@ export class AgentRunner {
           : null;
       const currentUserModelMessage = await buildCurrentUserMessage(
         this.ctx,
+        this.store,
+        session.id,
         userMessage,
         controller.signal,
         selectedContextBlock,

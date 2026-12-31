@@ -119,6 +119,7 @@ export default defineMainPlugin({
       session.compactedUpToMessageId = undefined;
       session.context = undefined;
       session.updatedAt = Date.now();
+      await store.clearSessionAttachments(id);
       await store.saveSession(session);
       const summary = toSessionSummary(session);
       ctx.rpc.emit('agent:event', { type: 'session:updated', session: summary });
@@ -146,6 +147,15 @@ export default defineMainPlugin({
 
     ctx.rpc.handle<{ runId: string }>('agent.cancel', async ({ runId }) => {
       return { cancelled: runner.cancel(runId) };
+    });
+
+    ctx.rpc.handle<{ sessionId: string; localId: string }>('attachment.read', async ({ sessionId, localId }) => {
+      const { data, mimeType } = await store.readSessionAttachment(sessionId, localId);
+      const base64 = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64');
+      return {
+        mimeType,
+        dataUrl: `data:${mimeType};base64,${base64}`,
+      };
     });
   },
 });

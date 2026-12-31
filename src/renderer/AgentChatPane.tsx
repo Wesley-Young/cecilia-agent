@@ -11,6 +11,7 @@ import {
   ChevronRight,
   Copy,
   Image as ImageIcon,
+  ImagePlus,
   MessagesSquare,
   RotateCcw,
   Square,
@@ -18,7 +19,18 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { type KeyboardEvent, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 
 import {
   type AgentContextSnapshot,
@@ -78,6 +90,40 @@ interface PendingDeltaOp {
 
 const BOTTOM_THRESHOLD_PX = 36;
 const JUMP_BUTTON_THRESHOLD_PX = 160;
+const MAX_PENDING_IMAGES = 6;
+const MAX_IMAGE_FILE_BYTES = 4 * 1024 * 1024;
+const SUPPORTED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('读取图片失败'));
+      }
+    };
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function attachmentIdentityKey(att: AgentImageAttachment, index: number): string {
+  return `${att.kind}:${att.localId ?? att.fileId ?? att.url ?? att.label ?? index}:${index}`;
+}
+
+function isImageFileTransfer(dataTransfer: DataTransfer | null): boolean {
+  if (!dataTransfer) return false;
+  if (dataTransfer.items && dataTransfer.items.length > 0) {
+    for (const item of Array.from(dataTransfer.items)) {
+      if (item.kind === 'file' && (!item.type || item.type.startsWith('image/'))) {
+        return true;
+      }
+    }
+  }
+  return Array.from(dataTransfer.types ?? []).includes('Files');
+}
 
 type SlashCommandName = 'clear' | 'compact';
 
@@ -584,16 +630,52 @@ const WorkStepsGroup = memo(function WorkStepsGroup({
 });
 
 const UserFeedRow = memo(function UserFeedRow({
+  ctx,
+  sessionId,
   message,
   authorName,
   avatarSrc,
   entering,
 }: {
+  ctx: RendererExtensionContext;
+  sessionId: string;
   message: AgentMessage;
   authorName: string;
   avatarSrc?: string;
   entering?: boolean;
 }) {
+  const handlePreviewAttachment = (att: AgentImageAttachment) => {
+    if (att.kind === 'image' && att.fileId) {
+      ctx.media.openImage({
+        type: 'image',
+        fileId: att.fileId,
+        width: 0,
+        height: 0,
+        subType: 'normal',
+        summary: att.label || '聊天图片',
+      });
+      return;
+    }
+    if (att.kind === 'url' && att.url) {
+      ctx.media.openImage({ url: att.url, summary: att.label });
+      return;
+    }
+    if (att.kind === 'inline' && att.dataUrl) {
+      ctx.media.openImage({ url: att.dataUrl, summary: att.label });
+      return;
+    }
+    if (att.kind === 'local' && att.localId) {
+      void ctx.rpc
+        .query<{ dataUrl: string }>('attachment.read', { sessionId, localId: att.localId })
+        .then((res) => {
+          ctx.media.openImage({ url: res.dataUrl, summary: att.label });
+        })
+        .catch(() => {
+          toast.danger('无法读取图片');
+        });
+    }
+  };
+
   return (
     <article
       className={entering ? 'cag-feed-row cag-feed-row-user cag-anim-msg-enter' : 'cag-feed-row cag-feed-row-user'}
@@ -615,14 +697,16 @@ const UserFeedRow = memo(function UserFeedRow({
                 <span>已选 {message.selectedMessages.messageIds.length} 条消息</span>
               </span>
             ) : null}
-            {message.attachments?.map((att) => (
-              <span
-                key={`${message.id}-att-${att.fileId ?? att.url ?? att.label ?? att.kind}`}
-                className="cag-attachment-tag"
+            {message.attachments?.map((att, idx) => (
+              <button
+                key={`${message.id}-att-${attachmentIdentityKey(att, idx)}`}
+                type="button"
+                className="cag-attachment-tag cag-attachment-tag-clickable"
+                onClick={() => handlePreviewAttachment(att)}
               >
                 <ImageIcon size={12} />
                 <span>{att.label || '附带图片'}</span>
-              </span>
+              </button>
             ))}
           </div>
         ) : null}
@@ -795,12 +879,15 @@ export function AgentChatPane({
   const [atIndex, setAtIndex] = useState(0);
   const [atDismissedStart, setAtDismissedStart] = useState<number | null>(null);
   const [sendError, setSendError] = useState<string | undefined>();
+  const [draggingImages, setDraggingImages] = useState(false);
   const [scrolledUp, setScrolledUp] = useState(false);
   const [enteringIds, setEnteringIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
   const knownMessageIdsRef = useRef<{ sessionId: string | undefined; ids: Set<string> }>({
     sessionId: undefined,
     ids: new Set(),
@@ -1324,9 +1411,134 @@ export function AgentChatPane({
     [ctx, session, isBusy, selectedModel, peer, peerTitle],
   );
 
+  const addImageFiles = useCallback(async (files: readonly File[]) => {
+    const imageFiles = files.filter((file) => file.type.startsWith('image/'));
+    if (imageFiles.length === 0) return;
+
+    const added: AgentImageAttachment[] = [];
+    let skippedUnsupported = 0;
+    let skippedOversize = 0;
+
+    for (const file of imageFiles) {
+      if (!SUPPORTED_IMAGE_MIME_TYPES.has(file.type.toLowerCase())) {
+        skippedUnsupported += 1;
+        continue;
+      }
+      if (file.size <= 0 || file.size > MAX_IMAGE_FILE_BYTES) {
+        skippedOversize += 1;
+        continue;
+      }
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        added.push({
+          kind: 'inline',
+          dataUrl,
+          mimeType: file.type.toLowerCase(),
+          label: file.name?.trim() || '粘贴图片',
+        });
+      } catch {
+        skippedUnsupported += 1;
+      }
+    }
+
+    if (added.length > 0) {
+      setPendingAttachments((prev) => {
+        const slots = Math.max(0, MAX_PENDING_IMAGES - prev.length);
+        if (slots === 0) {
+          toast(`最多附带 ${MAX_PENDING_IMAGES} 张图片`);
+          return prev;
+        }
+        if (added.length > slots) {
+          toast(`最多附带 ${MAX_PENDING_IMAGES} 张图片，已保留前 ${slots} 张`);
+        }
+        return [...prev, ...added.slice(0, slots)];
+      });
+      setSendError(undefined);
+    }
+
+    if (skippedOversize > 0) {
+      setSendError('单张图片不能超过 4 MB');
+    } else if (skippedUnsupported > 0 && added.length === 0) {
+      setSendError('仅支持 PNG、JPEG、GIF 或 WebP 图片');
+    }
+  }, []);
+
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!selectedModel || loading || isBusy) return;
+    const clipboard = event.clipboardData;
+    if (!clipboard) return;
+    const files: File[] = [];
+    for (const item of Array.from(clipboard.items ?? [])) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    if (files.length === 0 && clipboard.files.length > 0) {
+      for (const file of Array.from(clipboard.files)) {
+        if (file.type.startsWith('image/')) files.push(file);
+      }
+    }
+    if (files.length === 0) return;
+
+    const plainText = clipboard.getData('text/plain');
+    if (!plainText) {
+      event.preventDefault();
+    }
+    void addImageFiles(files);
+  };
+
+  const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files ? Array.from(event.target.files) : [];
+    event.target.value = '';
+    if (files.length > 0) {
+      void addImageFiles(files);
+    }
+  };
+
+  const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (!selectedModel || loading || !isImageFileTransfer(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current += 1;
+    setDraggingImages(true);
+  };
+
+  const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!selectedModel || loading || !isImageFileTransfer(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!draggingImages) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDraggingImages(false);
+    }
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    dragDepthRef.current = 0;
+    if (!draggingImages && !isImageFileTransfer(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setDraggingImages(false);
+    if (!selectedModel || loading || isBusy) return;
+    const files = Array.from(event.dataTransfer.files ?? []);
+    if (files.length > 0) {
+      void addImageFiles(files);
+    }
+  };
+
   const handleSubmit = () => {
     const trimmed = draft.trim();
-    if (!trimmed || isBusy) return;
+    const hasAttachments = pendingAttachments.length > 0;
+    const hasSelection = Boolean(pendingSelectedMessages && pendingSelectedMessages.messageIds.length > 0);
+    if ((!trimmed && !hasAttachments && !hasSelection) || isBusy) return;
     if (slashMatches.length > 0) {
       void executeSlashCommand(slashMatches[activeSlashIndex].name);
       return;
@@ -1340,8 +1552,10 @@ export function AgentChatPane({
       void executeSlashCommand('compact');
       return;
     }
-    const content = draft;
-    const attachments = pendingAttachments.length > 0 ? pendingAttachments : undefined;
+    const content =
+      trimmed ||
+      (hasAttachments ? (pendingAttachments.length > 1 ? '看看这些图片。' : '看看这张图。') : '总结这些消息。');
+    const attachments = hasAttachments ? pendingAttachments : undefined;
     const selectedMessages = pendingSelectedMessages ?? undefined;
     setDraft('');
     setPendingAttachments([]);
@@ -1450,7 +1664,13 @@ export function AgentChatPane({
     enterDirection < 0 ? 'cag-anim-chat-down' : enterDirection > 0 ? 'cag-anim-chat-up' : 'cag-anim-view-enter';
 
   return (
-    <div className={compact ? 'cag-chat-pane cag-chat-pane-compact' : 'cag-chat-pane'}>
+    <div
+      className={compact ? 'cag-chat-pane cag-chat-pane-compact' : 'cag-chat-pane'}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <div className="cag-chat-viewport">
         <div ref={scrollRef} className="cag-chat-scroll" onScroll={handleScroll}>
           {loading ? (
@@ -1485,6 +1705,8 @@ export function AgentChatPane({
                 msg.role === 'user' ? (
                   <UserFeedRow
                     key={msg.id}
+                    ctx={ctx}
+                    sessionId={sessionId ?? ''}
                     message={msg}
                     authorName={selfName}
                     avatarSrc={selfAvatarSrc}
@@ -1536,23 +1758,29 @@ export function AgentChatPane({
                 </button>
               </span>
             ) : null}
-            {pendingAttachments.map((att) => {
-              const attKey = `${att.kind}:${att.fileId ?? att.url ?? att.label ?? 'img'}`;
+            {pendingAttachments.map((att, idx) => {
+              const attKey = attachmentIdentityKey(att, idx);
+              const previewSrc = att.kind === 'inline' ? att.dataUrl : att.kind === 'url' ? att.url : undefined;
               return (
                 <span key={attKey} className="cag-attachment-tag">
-                  <ImageIcon size={12} />
-                  <span>{att.label || '附带图片'}</span>
+                  {previewSrc ? (
+                    <button
+                      type="button"
+                      className="cag-attachment-thumb-btn"
+                      aria-label={`预览 ${att.label || '图片'}`}
+                      onClick={() => ctx.media.openImage({ url: previewSrc, summary: att.label })}
+                    >
+                      <img src={previewSrc} alt={att.label || '附带图片'} className="cag-attachment-thumb" />
+                    </button>
+                  ) : (
+                    <ImageIcon size={12} />
+                  )}
+                  <span className="cag-attachment-label">{att.label || '附带图片'}</span>
                   <button
                     type="button"
                     className="cag-attachment-remove"
                     aria-label="移除图片"
-                    onClick={() =>
-                      setPendingAttachments((prev) =>
-                        prev.filter(
-                          (item) => `${item.kind}:${item.fileId ?? item.url ?? item.label ?? 'img'}` !== attKey,
-                        ),
-                      )
-                    }
+                    onClick={() => setPendingAttachments((prev) => prev.filter((_, itemIdx) => itemIdx !== idx))}
                   >
                     <X size={11} />
                   </button>
@@ -1624,12 +1852,30 @@ export function AgentChatPane({
             </div>
           ) : null}
           <div className="cag-prompt-pill">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/gif,image/webp"
+              multiple
+              hidden
+              onChange={handleFileInputChange}
+            />
+            <button
+              type="button"
+              className="cag-prompt-icon-btn"
+              aria-label="添加图片"
+              title="添加图片（也支持粘贴或拖入）"
+              disabled={!selectedModel || loading || isBusy}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <ImagePlus size={15} />
+            </button>
             <textarea
               ref={textareaRef}
               className="cag-prompt-input"
               rows={1}
               value={draft}
-              placeholder={selectedModel ? '输入消息、@ 提及或 / 命令…' : '请先配置模型'}
+              placeholder={selectedModel ? '输入消息、@ 提及、/ 命令或粘贴图片…' : '请先配置模型'}
               disabled={!selectedModel || loading}
               onChange={(event) => {
                 setDraft(event.target.value);
@@ -1644,6 +1890,7 @@ export function AgentChatPane({
               onClick={(event) => setCaretPos(event.currentTarget.selectionStart ?? draft.length)}
               onKeyUp={(event) => setCaretPos(event.currentTarget.selectionStart ?? draft.length)}
               onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
             />
             {activeRun ? (
               <Button
@@ -1662,7 +1909,12 @@ export function AgentChatPane({
                 size="sm"
                 isIconOnly
                 className="cag-prompt-btn"
-                isDisabled={!selectedModel || !draft.trim() || loading || isBusy}
+                isDisabled={
+                  !selectedModel ||
+                  (!draft.trim() && pendingAttachments.length === 0 && !pendingSelectedMessages) ||
+                  loading ||
+                  isBusy
+                }
                 onPress={handleSubmit}
                 aria-label="发送"
               >
@@ -1673,6 +1925,15 @@ export function AgentChatPane({
         </div>
         <ContextMeter context={session?.context} />
       </div>
+
+      {draggingImages ? (
+        <div className="cag-drop-overlay" aria-hidden="true">
+          <div className="cag-drop-overlay-inner">
+            <ImagePlus size={20} />
+            <span>松开以添加图片</span>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

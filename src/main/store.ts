@@ -14,7 +14,7 @@ import {
 } from '../types.ts';
 
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const PROVIDERS_KEY = 'providers';
@@ -22,6 +22,49 @@ const SETTINGS_KEY = 'settings';
 const WEB_TOOLS_API_KEY_SECRET = 'deepseek_web_tools_apiKey';
 const FALLBACK_SESSION_PREFIX = 'session:';
 const MAX_SESSIONS = 100;
+const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+const LOCAL_ATTACHMENT_ID_RE = /^[a-zA-Z0-9_-]+\.(png|jpg|gif|webp)$/;
+const DATA_URL_IMAGE_RE = /^data:(image\/(?:png|jpeg|jpg|gif|webp));base64,([A-Za-z0-9+/=\s]+)$/i;
+
+const MIME_TO_EXT: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+};
+
+const EXT_TO_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+};
+
+export function decodeInlineImageDataUrl(dataUrl: string): { data: Uint8Array; mimeType: string; ext: string } {
+  const match = DATA_URL_IMAGE_RE.exec(dataUrl.trim());
+  if (!match) {
+    throw new Error('仅支持 PNG、JPEG、GIF 或 WebP 图片');
+  }
+  const rawMime = match[1].toLowerCase();
+  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  const ext = MIME_TO_EXT[mimeType];
+  if (!ext) {
+    throw new Error('不支持的图片格式');
+  }
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.byteLength === 0) {
+    throw new Error('图片内容为空');
+  }
+  if (buffer.byteLength > MAX_INLINE_IMAGE_BYTES) {
+    throw new Error('单张图片不能超过 4 MB');
+  }
+  return {
+    data: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength),
+    mimeType,
+    ext,
+  };
+}
 
 export function isOfficialDeepSeekUrl(baseUrl: string): boolean {
   try {
@@ -252,6 +295,65 @@ export class AgentStore {
     return join(profileDir, 'sessions');
   }
 
+  private getSessionAttachmentsDir(sessionId: string): string | null {
+    const profileDir = this.ctx.storage.getProfileDir();
+    if (!profileDir) return null;
+    const safeSessionId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    return join(profileDir, 'attachments', safeSessionId);
+  }
+
+  async saveSessionAttachment(
+    sessionId: string,
+    dataUrl: string,
+    label?: string,
+  ): Promise<{ kind: 'local' | 'inline'; localId?: string; dataUrl?: string; mimeType: string; label?: string }> {
+    const decoded = decodeInlineImageDataUrl(dataUrl);
+    const dir = this.getSessionAttachmentsDir(sessionId);
+    if (!dir) {
+      return {
+        kind: 'inline',
+        dataUrl,
+        mimeType: decoded.mimeType,
+        label,
+      };
+    }
+    await mkdir(dir, { recursive: true });
+    const localId = `att-${randomUUID().slice(0, 10)}.${decoded.ext}`;
+    await writeFile(join(dir, localId), decoded.data);
+    return {
+      kind: 'local',
+      localId,
+      mimeType: decoded.mimeType,
+      label,
+    };
+  }
+
+  async readSessionAttachment(sessionId: string, localId: string): Promise<{ data: Uint8Array; mimeType: string }> {
+    if (!LOCAL_ATTACHMENT_ID_RE.test(localId)) {
+      throw new Error('无效的附件标识');
+    }
+    const dir = this.getSessionAttachmentsDir(sessionId);
+    if (!dir) {
+      throw new Error('本地附件目录不可用');
+    }
+    const buffer = await readFile(join(dir, localId));
+    if (buffer.byteLength > MAX_INLINE_IMAGE_BYTES) {
+      throw new Error('附件体积超过限制');
+    }
+    const ext = localId.slice(localId.lastIndexOf('.') + 1).toLowerCase();
+    const mimeType = EXT_TO_MIME[ext] ?? 'image/png';
+    return {
+      data: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength),
+      mimeType,
+    };
+  }
+
+  async clearSessionAttachments(sessionId: string): Promise<void> {
+    const dir = this.getSessionAttachmentsDir(sessionId);
+    if (!dir) return;
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+
   private sessionFilePath(dir: string, sessionId: string): string {
     const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
     return join(dir, `${safeId}.json`);
@@ -295,6 +397,7 @@ export class AgentStore {
   }
 
   async deleteSession(sessionId: string): Promise<void> {
+    await this.clearSessionAttachments(sessionId);
     const dir = this.getSessionsDir();
     if (dir) {
       try {
