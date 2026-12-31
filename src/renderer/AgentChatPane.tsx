@@ -14,6 +14,7 @@ import {
   MessagesSquare,
   RotateCcw,
   Square,
+  Users,
   Wrench,
   X,
 } from 'lucide-react';
@@ -1583,11 +1584,11 @@ export function AgentChatPane({
               })}
             </div>
           ) : showAtMenu ? (
-            <div className="cag-slash-menu cag-at-menu" role="listbox" aria-label="提及成员">
+            <div className="cag-slash-menu cag-at-menu" role="listbox" aria-label="提及联系人或群聊">
               {atLoading && atMatches.length === 0 ? (
                 <div className="cag-at-loading">
                   <Spinner size="sm" />
-                  <span>加载成员…</span>
+                  <span>加载列表…</span>
                 </div>
               ) : (
                 atMatches.map((item, idx) => {
@@ -1606,7 +1607,14 @@ export function AgentChatPane({
                       <span className="cag-at-person">
                         <Avatar src={item.avatarSrc} name={item.name} size="sm" className="cag-at-avatar" />
                         <span className="cag-at-name">{item.name}</span>
-                        {item.secondary ? <span className="cag-at-secondary">{item.secondary}</span> : null}
+                        {item.kind === 'group' ? (
+                          <span className="cag-at-kind" aria-label="群聊">
+                            <Users size={11} aria-hidden="true" />
+                            <span>{item.secondary ?? '群聊'}</span>
+                          </span>
+                        ) : item.secondary ? (
+                          <span className="cag-at-secondary">{item.secondary}</span>
+                        ) : null}
                       </span>
                       <span className="cag-at-uin">{item.uin}</span>
                     </button>

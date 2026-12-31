@@ -1,4 +1,11 @@
-import { friendName, memberName, type Peer, type SelfInfo } from '@acidify/cecilia-plugin-sdk/model';
+import {
+  friendName,
+  groupName,
+  memberName,
+  type Peer,
+  peerKey,
+  type SelfInfo,
+} from '@acidify/cecilia-plugin-sdk/model';
 import { createSearchIndex, type RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
 import { useEffect, useMemo, useState } from 'react';
 
@@ -23,8 +30,20 @@ export interface AtPersonCandidate {
   recentOrder: number;
 }
 
-/** Extensible union for `@` mentionable resources (starting with people). */
-export type AtCandidate = AtPersonCandidate;
+export interface AtGroupCandidate {
+  id: string;
+  kind: 'group';
+  name: string;
+  secondary?: string;
+  uin: number;
+  avatarSrc: string;
+  searchNames: string[];
+  tier: number;
+  recentOrder: number;
+}
+
+/** Extensible union for `@` mentionable resources (people and group chats). */
+export type AtCandidate = AtPersonCandidate | AtGroupCandidate;
 
 /** An `@` starts a mention wherever it is typed (matching Cecilia's chat composer), running until whitespace. */
 const AT_TRIGGER_RE = /@([^\s@]{0,32})$/;
@@ -43,7 +62,13 @@ export function formatAtInsertion(candidate: AtCandidate): string {
   switch (candidate.kind) {
     case 'person':
       return `@${candidate.name}(${candidate.uin}) `;
+    case 'group':
+      return `@${candidate.name}(group/${candidate.uin}) `;
   }
+}
+
+function compareCandidates(a: AtCandidate, b: AtCandidate): number {
+  return a.tier - b.tier || b.recentOrder - a.recentOrder || a.name.localeCompare(b.name);
 }
 
 export function useAtCandidates(
@@ -72,9 +97,19 @@ export function useAtCandidates(
     setLoading(true);
 
     const load = async (): Promise<AtCandidate[]> => {
+      const conversations = await ctx.chat.listConversations().catch(() => []);
+      const recentByPeer = new Map<string, number>();
+      for (const conv of conversations) {
+        recentByPeer.set(peerKey(conv.peer), conv.time || 0);
+      }
+
       if (peerScene === 'group' && peerUin !== undefined) {
-        const members = await ctx.contacts.getGroupMembers(peerUin);
-        const list: AtPersonCandidate[] = members.map((m) => {
+        const [members, groups] = await Promise.all([
+          ctx.contacts.getGroupMembers(peerUin).catch(() => []),
+          ctx.contacts.listGroups().catch(() => []),
+        ]);
+
+        const list: AtCandidate[] = members.map((m) => {
           const display = memberName(m);
           const secondary = m.card && m.nickname && m.card !== m.nickname ? m.nickname : undefined;
           const searchNames = Array.from(new Set([display, m.card, m.nickname, m.title].filter(Boolean)));
@@ -90,23 +125,46 @@ export function useAtCandidates(
             recentOrder: m.lastSpokeAt || 0,
           };
         });
-        list.sort((a, b) => b.recentOrder - a.recentOrder || a.tier - b.tier || a.name.localeCompare(b.name));
+
+        for (const g of groups) {
+          if (g.uin === peerUin) continue;
+          const display = groupName(g);
+          const secondary = g.remark && g.name && g.remark !== g.name ? g.name : undefined;
+          list.push({
+            id: `group:${g.uin}`,
+            kind: 'group',
+            name: display,
+            secondary,
+            uin: g.uin,
+            avatarSrc: `/avatars/group/${g.uin}/100`,
+            searchNames: Array.from(new Set([display, g.remark, g.name].filter(Boolean))),
+            tier: 2,
+            recentOrder: recentByPeer.get(peerKey({ scene: 'group', uin: g.uin })) ?? 0,
+          });
+        }
+
+        list.sort(compareCandidates);
         return list;
       }
 
-      const friends = await ctx.contacts.listFriends();
-      const seen = new Set<number>();
-      const list: AtPersonCandidate[] = [];
+      const [friends, groups] = await Promise.all([
+        ctx.contacts.listFriends().catch(() => []),
+        ctx.contacts.listGroups().catch(() => []),
+      ]);
 
-      const pushFriend = (
+      const seenPersons = new Set<number>();
+      const list: AtCandidate[] = [];
+
+      const pushPerson = (
         uin: number,
         name: string,
         secondary: string | undefined,
         aliases: string[],
         tier: number,
+        recentOrder: number,
       ) => {
-        if (seen.has(uin)) return;
-        seen.add(uin);
+        if (seenPersons.has(uin)) return;
+        seenPersons.add(uin);
         list.push({
           id: `person:${uin}`,
           kind: 'person',
@@ -116,11 +174,12 @@ export function useAtCandidates(
           avatarSrc: `/avatars/friend/${uin}/100`,
           searchNames: Array.from(new Set(aliases.filter(Boolean))),
           tier,
-          recentOrder: 0,
+          recentOrder,
         });
       };
 
-      if (peerScene === 'friend' && peerUin !== undefined) {
+      const isFriendChat = peerScene === 'friend' && peerUin !== undefined;
+      if (isFriendChat) {
         const currentFriend = friends.find((f) => f.uin === peerUin);
         if (currentFriend) {
           const display = friendName(currentFriend);
@@ -128,28 +187,57 @@ export function useAtCandidates(
             currentFriend.remark && currentFriend.nickname && currentFriend.remark !== currentFriend.nickname
               ? currentFriend.nickname
               : undefined;
-          pushFriend(
+          pushPerson(
             currentFriend.uin,
             display,
             secondary,
             [display, currentFriend.remark, currentFriend.nickname, currentFriend.qid],
             0,
+            recentByPeer.get(peerKey({ scene: 'friend', uin: currentFriend.uin })) ?? 0,
           );
         }
       }
 
       if (selfUin) {
         const name = selfNickname?.trim() || String(selfUin);
-        pushFriend(selfUin, name, '我', [name, '我'], peerScene === 'friend' ? 1 : 2);
+        pushPerson(selfUin, name, '我', [name, '我'], isFriendChat ? 1 : 2, 0);
+      }
+
+      const recentTier = isFriendChat ? 2 : 0;
+      const otherTier = isFriendChat ? 3 : 1;
+
+      for (const g of groups) {
+        const display = groupName(g);
+        const secondary = g.remark && g.name && g.remark !== g.name ? g.name : undefined;
+        const recentOrder = recentByPeer.get(peerKey({ scene: 'group', uin: g.uin })) ?? 0;
+        list.push({
+          id: `group:${g.uin}`,
+          kind: 'group',
+          name: display,
+          secondary,
+          uin: g.uin,
+          avatarSrc: `/avatars/group/${g.uin}/100`,
+          searchNames: Array.from(new Set([display, g.remark, g.name].filter(Boolean))),
+          tier: recentOrder > 0 ? recentTier : otherTier,
+          recentOrder,
+        });
       }
 
       for (const f of friends) {
         const display = friendName(f);
         const secondary = f.remark && f.nickname && f.remark !== f.nickname ? f.nickname : undefined;
-        pushFriend(f.uin, display, secondary, [display, f.remark, f.nickname, f.qid], 2);
+        const recentOrder = recentByPeer.get(peerKey({ scene: 'friend', uin: f.uin })) ?? 0;
+        pushPerson(
+          f.uin,
+          display,
+          secondary,
+          [display, f.remark, f.nickname, f.qid],
+          recentOrder > 0 ? recentTier : otherTier,
+          recentOrder,
+        );
       }
 
-      list.sort((a, b) => a.tier - b.tier || a.name.localeCompare(b.name));
+      list.sort(compareCandidates);
       return list;
     };
 
