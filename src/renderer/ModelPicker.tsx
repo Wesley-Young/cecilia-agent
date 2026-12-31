@@ -1,4 +1,4 @@
-import { Button, Popover } from '@acidify/cecilia-plugin-sdk/ui';
+import { Button, type PluginPopoverPlacement, Popover } from '@acidify/cecilia-plugin-sdk/ui';
 import { Check, ChevronDown, Cpu, Terminal } from 'lucide-react';
 import { useState } from 'react';
 
@@ -9,10 +9,11 @@ interface ModelPickerProps {
   state: AgentStateSnapshot | null;
   disabled?: boolean;
   compact?: boolean;
+  placement?: PluginPopoverPlacement;
   onSelect: (providerId: string, modelId: string) => void;
 }
 
-export function ModelPicker({ state, disabled, compact, onSelect }: ModelPickerProps) {
+export function ModelPicker({ state, disabled, compact, placement = 'bottom end', onSelect }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const enabledProviders = (state?.providers ?? []).filter((p) => p.enabled && p.models.length > 0);
   const resolved = resolveSelectedModel(state);
@@ -30,7 +31,7 @@ export function ModelPicker({ state, disabled, compact, onSelect }: ModelPickerP
     <Popover
       isOpen={open}
       onOpenChange={setOpen}
-      placement="bottom end"
+      placement={placement}
       aria-label="切换模型"
       className="cag-model-popover"
       trigger={

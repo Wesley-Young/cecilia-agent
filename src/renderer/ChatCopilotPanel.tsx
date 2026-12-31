@@ -1,7 +1,7 @@
 import { type Conversation, type Peer, peerKey, samePeer } from '@acidify/cecilia-plugin-sdk/model';
 import { getCeciliaSdk, type RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
 import { AlertDialog, Button, Popover, Tooltip } from '@acidify/cecilia-plugin-sdk/ui';
-import { Check, History, Maximize2, Plus, Trash2, X } from 'lucide-react';
+import { Check, ChevronDown, Maximize2, Plus, Trash2, X } from 'lucide-react';
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { AgentSession, AgentSessionSummary, AgentStreamEvent } from '../types.ts';
@@ -353,6 +353,7 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
     .join(' ');
 
   const isCurrentSessionEmpty = !session || session.messages.length === 0;
+  const sessionTitle = session?.title?.trim() || '新对话';
 
   return (
     <div
@@ -375,42 +376,20 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
 
         <div className="cag-copilot-header">
           <div className="cag-copilot-title-wrap">
-            <span className="cag-copilot-title">Copilot</span>
-          </div>
-          <div className="cag-copilot-actions">
-            <ModelPicker
-              state={state}
-              compact
-              onSelect={(providerId, modelId) => {
-                void ctx.rpc.mutate('settings.update', {
-                  lastProviderId: providerId,
-                  lastModelId: modelId,
-                });
-              }}
-            />
-            <Tooltip content="新建对话" placement="bottom">
-              <Button
-                variant="ghost"
-                size="sm"
-                isIconOnly
-                isDisabled={isCurrentSessionEmpty || loading}
-                aria-label="新建对话"
-                onPress={() => void startFreshSession()}
-              >
-                <Plus size={14} />
-              </Button>
-            </Tooltip>
             {history.length > 0 ? (
               <Popover
                 isOpen={historyOpen}
                 onOpenChange={setHistoryOpen}
-                placement="bottom end"
+                placement="bottom start"
                 offset={6}
                 aria-label="历史对话"
                 className="cag-history-popover"
                 trigger={
-                  <Button variant="ghost" size="sm" isIconOnly aria-label="历史对话">
-                    <History size={14} />
+                  <Button variant="ghost" size="sm" className="cag-copilot-title-trigger" aria-label="切换历史对话">
+                    <span className="cag-copilot-title-text" title={sessionTitle}>
+                      {sessionTitle}
+                    </span>
+                    <ChevronDown size={13} className="cag-shrink-0 cag-text-muted" aria-hidden="true" />
                   </Button>
                 }
               >
@@ -453,7 +432,25 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
                   })}
                 </div>
               </Popover>
-            ) : null}
+            ) : (
+              <span className="cag-copilot-title" title={sessionTitle}>
+                {sessionTitle}
+              </span>
+            )}
+          </div>
+          <div className="cag-copilot-actions">
+            <Tooltip content="新建对话" placement="bottom">
+              <Button
+                variant="ghost"
+                size="sm"
+                isIconOnly
+                isDisabled={isCurrentSessionEmpty || loading}
+                aria-label="新建对话"
+                onPress={() => void startFreshSession()}
+              >
+                <Plus size={14} />
+              </Button>
+            </Tooltip>
             {session ? (
               <Tooltip content="在工作台打开" placement="bottom">
                 <Button
@@ -487,6 +484,19 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
           onExternalTriggerConsumed={() => setExternalTrigger(null)}
           readDraftRef={readDraftRef}
           onMoveToNewSession={(transfer) => void startFreshSession(transfer)}
+          composerActions={
+            <ModelPicker
+              state={state}
+              compact
+              placement="top end"
+              onSelect={(providerId, modelId) => {
+                void ctx.rpc.mutate('settings.update', {
+                  lastProviderId: providerId,
+                  lastModelId: modelId,
+                });
+              }}
+            />
+          }
         />
 
         <AlertDialog

@@ -446,31 +446,50 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 10px 0 14px;
+  padding: 0 10px 0 8px;
   border-bottom: 1px solid var(--separator);
   background: var(--surface);
 }
 
 .cag-copilot-title-wrap {
+  flex: 1;
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
 }
 
 .cag-copilot-title {
-  font-size: 14px;
+  padding: 0 6px;
+  font-size: 13.5px;
   font-weight: 600;
+  min-width: 0;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cag-copilot-title-trigger {
+  max-width: 100%;
+  min-width: 0;
+  padding-inline: 6px;
+  gap: 4px;
+}
+
+.cag-copilot-title-text {
+  font-size: 13.5px;
+  font-weight: 600;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .cag-copilot-actions {
-  flex: 1;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 2px;
-  min-width: 0;
 }
 
 /* Per-chat Copilot history popover */
@@ -2008,11 +2027,16 @@
 }
 
 .cag-prompt-footer-right {
+  flex: 1;
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
   min-width: 0;
+}
+
+.cag-chat-pane-compact .cag-prompt-footer-right {
+  gap: 6px;
 }
 
 .cag-prompt-icon-btn {

@@ -27,6 +27,7 @@ import {
   type KeyboardEvent,
   type MutableRefObject,
   memo,
+  type ReactNode,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -93,6 +94,8 @@ export interface AgentChatPaneProps {
   readDraftRef?: MutableRefObject<(() => AgentDraftTransfer) | null>;
   /** Optional callback to move the current unsent draft & attachments into a fresh empty session. */
   onMoveToNewSession?: (draft: AgentDraftTransfer) => void;
+  /** Optional controls rendered immediately to the left of the send/stop button in the composer footer. */
+  composerActions?: ReactNode;
 }
 
 interface PendingDeltaOp {
@@ -415,7 +418,15 @@ function CompactionDivider({ beforeTokens, afterTokens }: { beforeTokens: number
 const CONTEXT_RING_RADIUS = 5;
 const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_RING_RADIUS;
 
-function ContextMeter({ context, compact }: { context?: AgentContextSnapshot; compact?: boolean }) {
+function ContextMeter({
+  context,
+  compact,
+  dense,
+}: {
+  context?: AgentContextSnapshot;
+  compact?: boolean;
+  dense?: boolean;
+}) {
   const used = context?.usedTokens ?? 0;
   const limit = context?.limitTokens || CONTEXT_COMPACT_THRESHOLD;
   const compacting = Boolean(context?.compacting);
@@ -461,9 +472,11 @@ function ContextMeter({ context, compact }: { context?: AgentContextSnapshot; co
               strokeDashoffset={dashOffset}
             />
           </svg>
-          <span className="cag-context-value">
-            {formatTokenCount(used)} / {formatTokenCount(limit)}
-          </span>
+          {!dense ? (
+            <span className="cag-context-value">
+              {formatTokenCount(used)} / {formatTokenCount(limit)}
+            </span>
+          ) : null}
           <span className="cag-context-pct">{percent}%</span>
           {!compact && compactionCount > 0 ? (
             <span className="cag-context-compacted">已压缩 {compactionCount} 次</span>
@@ -1058,6 +1071,7 @@ export function AgentChatPane({
   onExternalTriggerConsumed,
   readDraftRef,
   onMoveToNewSession,
+  composerActions,
 }: AgentChatPaneProps) {
   const account = ctx.account.useAccount();
   const selfName = account.self?.nickname?.trim() || '你';
@@ -2174,7 +2188,14 @@ export function AgentChatPane({
                 </button>
               </div>
               <div className="cag-prompt-footer-right">
-                {!isAcpModel ? <ContextMeter context={session?.context} compact={compact} /> : null}
+                {!isAcpModel ? (
+                  <ContextMeter
+                    context={session?.context}
+                    compact={compact}
+                    dense={Boolean(compact && composerActions)}
+                  />
+                ) : null}
+                {composerActions}
                 {activeRun ? (
                   <Button
                     variant="danger-soft"
