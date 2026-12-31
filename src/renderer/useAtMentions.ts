@@ -26,7 +26,8 @@ export interface AtPersonCandidate {
 /** Extensible union for `@` mentionable resources (starting with people). */
 export type AtCandidate = AtPersonCandidate;
 
-const AT_TRIGGER_RE = /(?:^|[\s，。！？、；：（([「『])@([^\s@]*)$/;
+/** An `@` starts a mention wherever it is typed (matching Cecilia's chat composer), running until whitespace. */
+const AT_TRIGGER_RE = /@([^\s@]{0,32})$/;
 const MAX_VISIBLE_CANDIDATES = 8;
 
 export function findAtTrigger(text: string, caret: number): AtTrigger | null {
@@ -35,9 +36,7 @@ export function findAtTrigger(text: string, caret: number): AtTrigger | null {
   const match = AT_TRIGGER_RE.exec(before);
   if (!match) return null;
   const query = match[1] ?? '';
-  const start = caret - query.length - 1;
-  if (start < 0 || text[start] !== '@') return null;
-  return { start, end: caret, query };
+  return { start: match.index, end: caret, query };
 }
 
 export function formatAtInsertion(candidate: AtCandidate): string {
