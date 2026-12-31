@@ -103,9 +103,12 @@ const BOTTOM_THRESHOLD_PX = 36;
 const JUMP_BUTTON_THRESHOLD_PX = 160;
 const MAX_PENDING_IMAGES = 6;
 const MAX_IMAGE_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_RAW_IMAGE_INPUT_BYTES = 20 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION = 2048;
+const IMAGE_COMPRESS_QUALITY = 0.85;
 const SUPPORTED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
-function readFileAsDataUrl(file: File): Promise<string> {
+function readBlobAsDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -116,8 +119,69 @@ function readFileAsDataUrl(file: File): Promise<string> {
       }
     };
     reader.onerror = () => reject(new Error('读取图片失败'));
-    reader.readAsDataURL(file);
+    reader.readAsDataURL(blob);
   });
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality: number): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), type, quality);
+  });
+}
+
+/**
+ * Downscales large static screenshots/photos to at most `MAX_IMAGE_DIMENSION` on the longest edge and re-encodes to
+ * WebP/JPEG so pasted Retina screenshots shrink by 70–90% while preserving GIF animations verbatim.
+ */
+async function compressImageFileForUpload(file: File): Promise<{ blob: Blob; mimeType: string }> {
+  const originalMime = file.type.toLowerCase();
+  if (originalMime === 'image/gif' || typeof createImageBitmap !== 'function') {
+    return { blob: file, mimeType: originalMime };
+  }
+
+  let bitmap: ImageBitmap | null = null;
+  try {
+    bitmap = await createImageBitmap(file);
+    const { width, height } = bitmap;
+    if (width <= 0 || height <= 0) {
+      return { blob: file, mimeType: originalMime };
+    }
+
+    const longest = Math.max(width, height);
+    const scale = longest > MAX_IMAGE_DIMENSION ? MAX_IMAGE_DIMENSION / longest : 1;
+    const targetWidth = Math.max(1, Math.round(width * scale));
+    const targetHeight = Math.max(1, Math.round(height * scale));
+    const resized = scale < 1;
+
+    // Skip re-encoding tiny already-compressed files that do not exceed dimensions.
+    if (!resized && file.size <= 160 * 1024 && originalMime !== 'image/png') {
+      return { blob: file, mimeType: originalMime };
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const context = canvas.getContext('2d');
+    if (!context) {
+      return { blob: file, mimeType: originalMime };
+    }
+    context.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
+
+    const webp = await canvasToBlob(canvas, 'image/webp', IMAGE_COMPRESS_QUALITY);
+    const encoded =
+      webp && webp.type === 'image/webp' ? webp : await canvasToBlob(canvas, 'image/jpeg', IMAGE_COMPRESS_QUALITY);
+    if (!encoded) {
+      return { blob: file, mimeType: originalMime };
+    }
+    if (resized || encoded.size < file.size) {
+      return { blob: encoded, mimeType: encoded.type || 'image/webp' };
+    }
+    return { blob: file, mimeType: originalMime };
+  } catch {
+    return { blob: file, mimeType: originalMime };
+  } finally {
+    bitmap?.close();
+  }
 }
 
 function attachmentIdentityKey(att: AgentImageAttachment, index: number): string {
@@ -1457,20 +1521,26 @@ export function AgentChatPane({
     let skippedOversize = 0;
 
     for (const file of imageFiles) {
-      if (!SUPPORTED_IMAGE_MIME_TYPES.has(file.type.toLowerCase())) {
+      const mime = file.type.toLowerCase();
+      if (!SUPPORTED_IMAGE_MIME_TYPES.has(mime)) {
         skippedUnsupported += 1;
         continue;
       }
-      if (file.size <= 0 || file.size > MAX_IMAGE_FILE_BYTES) {
+      if (file.size <= 0 || file.size > MAX_RAW_IMAGE_INPUT_BYTES) {
         skippedOversize += 1;
         continue;
       }
       try {
-        const dataUrl = await readFileAsDataUrl(file);
+        const prepared = await compressImageFileForUpload(file);
+        if (prepared.blob.size <= 0 || prepared.blob.size > MAX_IMAGE_FILE_BYTES) {
+          skippedOversize += 1;
+          continue;
+        }
+        const dataUrl = await readBlobAsDataUrl(prepared.blob);
         added.push({
           kind: 'inline',
           dataUrl,
-          mimeType: file.type.toLowerCase(),
+          mimeType: prepared.mimeType,
           label: file.name?.trim() || '粘贴图片',
         });
       } catch {

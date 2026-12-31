@@ -16,7 +16,7 @@ import {
 } from '../types.ts';
 
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const PROVIDERS_KEY = 'providers';
@@ -26,6 +26,7 @@ const SESSIONS_INDEX_FILENAME = 'sessions-index.json';
 const SESSIONS_INDEX_VERSION = 2;
 const MAX_SESSIONS = 100;
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_ATTACHMENTS_TOTAL_BYTES = 100 * 1024 * 1024;
 const LOCAL_ATTACHMENT_ID_RE = /^[a-zA-Z0-9_-]+\.(png|jpg|gif|webp)$/;
 const DATA_URL_IMAGE_RE = /^data:(image\/(?:png|jpeg|jpg|gif|webp));base64,([A-Za-z0-9+/=\s]+)$/i;
 
@@ -424,11 +425,14 @@ export class AgentStore {
     return join(profileDir, 'sessions');
   }
 
+  private safeSessionId(sessionId: string): string {
+    return sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  }
+
   private getSessionAttachmentsDir(sessionId: string): string | null {
     const profileDir = this.ctx.storage.getProfileDir();
     if (!profileDir) return null;
-    const safeSessionId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    return join(profileDir, 'attachments', safeSessionId);
+    return join(profileDir, 'attachments', this.safeSessionId(sessionId));
   }
 
   async saveSessionAttachment(
@@ -438,17 +442,90 @@ export class AgentStore {
   ): Promise<{ kind: 'local'; localId: string; mimeType: string; label?: string }> {
     const decoded = decodeInlineImageDataUrl(dataUrl);
     const profileDir = this.requireProfileDir();
-    const safeSessionId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const dir = join(profileDir, 'attachments', safeSessionId);
+    const dir = join(profileDir, 'attachments', this.safeSessionId(sessionId));
     await mkdir(dir, { recursive: true });
     const localId = `att-${randomUUID().slice(0, 10)}.${decoded.ext}`;
     await writeFile(join(dir, localId), decoded.data);
+    void this.reclaimAttachments(profileDir, sessionId).catch((error) => {
+      this.ctx.logger.warn('Failed to reclaim agent attachment storage', error);
+    });
     return {
       kind: 'local',
       localId,
       mimeType: decoded.mimeType,
       label,
     };
+  }
+
+  private async measureDirectoryBytes(dirPath: string): Promise<number> {
+    try {
+      const entries = await readdir(dirPath, { withFileTypes: true });
+      let total = 0;
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        try {
+          const info = await stat(join(dirPath, entry.name));
+          total += info.size;
+        } catch {
+          // Ignore files removed concurrently.
+        }
+      }
+      return total;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Removes orphaned attachment folders whose parent session no longer exists, and enforces a total per-profile
+   * attachment disk budget (`MAX_ATTACHMENTS_TOTAL_BYTES`) by evicting the oldest non-protected sessions first.
+   */
+  private async reclaimAttachments(profileDir: string, protectedSessionId?: string): Promise<void> {
+    const attachmentsRoot = join(profileDir, 'attachments');
+    const entries = await readdir(attachmentsRoot, { withFileTypes: true }).catch(() => null);
+    if (!entries) return;
+
+    const sessions = await this.loadIndex(profileDir);
+    const bySafeId = new Map<string, AgentSessionSummary>();
+    for (const item of sessions) {
+      bySafeId.set(this.safeSessionId(item.id), item);
+    }
+
+    const protectedSafeId = protectedSessionId ? this.safeSessionId(protectedSessionId) : null;
+    const activeDirs: Array<{ safeId: string; dirPath: string; bytes: number; updatedAt: number }> = [];
+    let totalBytes = 0;
+
+    for (const entry of entries) {
+      const entryPath = join(attachmentsRoot, entry.name);
+      if (!entry.isDirectory()) continue;
+      const owner = bySafeId.get(entry.name);
+      if (!owner && entry.name !== protectedSafeId) {
+        await rm(entryPath, { recursive: true, force: true }).catch(() => undefined);
+        continue;
+      }
+      const bytes = await this.measureDirectoryBytes(entryPath);
+      if (bytes === 0 && entry.name !== protectedSafeId) {
+        await rm(entryPath, { recursive: true, force: true }).catch(() => undefined);
+        continue;
+      }
+      totalBytes += bytes;
+      activeDirs.push({
+        safeId: entry.name,
+        dirPath: entryPath,
+        bytes,
+        updatedAt: owner?.updatedAt ?? Date.now(),
+      });
+    }
+
+    if (totalBytes <= MAX_ATTACHMENTS_TOTAL_BYTES) return;
+
+    activeDirs.sort((a, b) => a.updatedAt - b.updatedAt);
+    for (const item of activeDirs) {
+      if (totalBytes <= MAX_ATTACHMENTS_TOTAL_BYTES) break;
+      if (item.safeId === protectedSafeId) continue;
+      await rm(item.dirPath, { recursive: true, force: true }).catch(() => undefined);
+      totalBytes -= item.bytes;
+    }
   }
 
   async readSessionAttachment(sessionId: string, localId: string): Promise<{ data: Uint8Array; mimeType: string }> {
@@ -546,6 +623,7 @@ export class AgentStore {
     if (migratedFiles > 0) {
       this.ctx.logger.info(`Migrated ${migratedFiles} legacy agent session file(s) to deduplicated parts format`);
     }
+    void this.reclaimAttachments(profileDir).catch(() => undefined);
     return summaries;
   }
 
@@ -741,16 +819,18 @@ export class AgentStore {
     const profileDir = this.ctx.storage.getProfileDir();
     if (!profileDir) return;
     const sessions = await this.loadIndex(profileDir);
-    if (sessions.length <= MAX_SESSIONS) return;
-    const stale = sessions.slice(MAX_SESSIONS);
-    const staleIds = new Set(stale.map((item) => item.id));
-    const sessionsDir = join(profileDir, 'sessions');
-    await Promise.all(
-      stale.map(async (item) => {
-        await this.clearSessionAttachments(item.id);
-        await unlink(this.sessionFilePath(sessionsDir, item.id)).catch(() => undefined);
-      }),
-    );
-    await this.removeIndexEntries(profileDir, staleIds);
+    if (sessions.length > MAX_SESSIONS) {
+      const stale = sessions.slice(MAX_SESSIONS);
+      const staleIds = new Set(stale.map((item) => item.id));
+      const sessionsDir = join(profileDir, 'sessions');
+      await Promise.all(
+        stale.map(async (item) => {
+          await this.clearSessionAttachments(item.id);
+          await unlink(this.sessionFilePath(sessionsDir, item.id)).catch(() => undefined);
+        }),
+      );
+      await this.removeIndexEntries(profileDir, staleIds);
+    }
+    await this.reclaimAttachments(profileDir).catch(() => undefined);
   }
 }
