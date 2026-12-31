@@ -22,6 +22,7 @@ const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_CHAT_FILE_MAX_CHARS = 16_000;
 const MAX_CHAT_FILE_MAX_CHARS = 32_000;
 const MAX_MESSAGES_PER_FETCH = 120;
+const MAX_RANGE_MESSAGES_PER_FETCH = 150;
 const MAX_FORWARD_MESSAGES_PER_FETCH = 100;
 const DEEPSEEK_WEB_SEARCH_URL = 'https://api.deepseek.com/v1/tools/search';
 const DEEPSEEK_WEB_FETCH_URL = 'https://api.deepseek.com/v1/tools/fetch';
@@ -225,6 +226,93 @@ const KNOWN_BINARY_EXTENSIONS = new Set([
   'sqlite',
   'db',
 ]);
+
+const LOCAL_DATE_ONLY_RE = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/;
+const LOCAL_DATETIME_RE = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/;
+
+function parseFlexibleTimeSeconds(value: string | number, bound: 'start' | 'end'): number {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Error(`无效的时间戳：${String(value)}`);
+    }
+    const sec = value > 1e11 ? Math.floor(value / 1000) : Math.floor(value);
+    return bound === 'end' ? sec + 1 : sec;
+  }
+
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new Error('时间参数不能为空。');
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const num = Number(trimmed);
+    const sec = num > 1e11 ? Math.floor(num / 1000) : Math.floor(num);
+    return bound === 'end' ? sec + 1 : sec;
+  }
+
+  const dateOnly = LOCAL_DATE_ONLY_RE.exec(trimmed);
+  if (dateOnly) {
+    const year = Number(dateOnly[1]);
+    const month = Number(dateOnly[2]);
+    const day = Number(dateOnly[3]);
+    const d = new Date(year, month - 1, day, 0, 0, 0, 0);
+    if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) {
+      throw new Error(`无效的日期：${trimmed}`);
+    }
+    if (bound === 'end') {
+      d.setDate(d.getDate() + 1);
+    }
+    return Math.floor(d.getTime() / 1000);
+  }
+
+  const localDt = LOCAL_DATETIME_RE.exec(trimmed);
+  if (localDt) {
+    const year = Number(localDt[1]);
+    const month = Number(localDt[2]);
+    const day = Number(localDt[3]);
+    const hour = Number(localDt[4]);
+    const minute = Number(localDt[5]);
+    const hasSecond = localDt[6] !== undefined;
+    const second = hasSecond ? Number(localDt[6]) : 0;
+    const d = new Date(year, month - 1, day, hour, minute, second, 0);
+    if (
+      d.getFullYear() !== year ||
+      d.getMonth() !== month - 1 ||
+      d.getDate() !== day ||
+      d.getHours() !== hour ||
+      d.getMinutes() !== minute
+    ) {
+      throw new Error(`无效的日期时间：${trimmed}`);
+    }
+    const sec = Math.floor(d.getTime() / 1000);
+    if (bound === 'end') {
+      return hasSecond ? sec + 1 : sec + 60;
+    }
+    return sec;
+  }
+
+  const parsedMs = Date.parse(trimmed);
+  if (Number.isNaN(parsedMs)) {
+    throw new Error(`无法解析时间「${trimmed}」，请使用 YYYY-MM-DD、YYYY-MM-DD HH:mm 或 Unix 时间戳。`);
+  }
+  const sec = Math.floor(parsedMs / 1000);
+  return bound === 'end' ? sec + 1 : sec;
+}
+
+function searchHitToChatMessage(hit: MessageSearchHit): ChatMessage {
+  return {
+    id: hit.id,
+    peer: hit.peer,
+    seq: hit.seq,
+    anchorSeq: hit.seq,
+    time: hit.time,
+    sender: hit.sender,
+    segments: hit.segments,
+    outgoing: hit.outgoing,
+    status: 'sent',
+    reactions: [],
+    recalledBy: null,
+  };
+}
 
 function splitTimestamp(unixSeconds: number): { date: string; clock: string } {
   if (!unixSeconds || unixSeconds <= 0) return { date: '未知日期', clock: '' };
@@ -1335,19 +1423,7 @@ async function resolveSelectedMessages(
       if (page.items.length === 0) break;
       for (const hit of page.items) {
         if (targetSet.has(hit.id) && !found.has(hit.id)) {
-          found.set(hit.id, {
-            id: hit.id,
-            peer: hit.peer,
-            seq: hit.seq,
-            anchorSeq: hit.seq,
-            time: hit.time,
-            sender: hit.sender,
-            segments: hit.segments,
-            outgoing: hit.outgoing,
-            status: 'sent',
-            reactions: [],
-            recalledBy: null,
-          });
+          found.set(hit.id, searchHitToChatMessage(hit));
         }
       }
       searchCursor = page.nextCursor;
@@ -1590,20 +1666,104 @@ export function createCeciliaReadOnlyTools(
     }),
 
     get_messages_around: tool({
-      description: '读取指定会话中某条消息序号（seq）前后的上下文记录，适合定位引用消息或搜索命中后的完整对话上下文。',
+      description:
+        '读取指定会话中某条消息序号（seq）前后的上下文记录，支持双向追更：省略 direction 时返回锚点周边上下文；传 direction="forward" 从 cursor（或 seq）往后追更新消息，传 direction="backward" 往前翻更早消息。',
       inputSchema: z.object({
         scene: sceneSchema.optional().describe('会话类型：friend / group / dataline'),
         uin: z.number().int().optional().describe('好友 QQ 号或群号'),
-        seq: z.number().int().positive().describe('目标消息的 seq 序号'),
+        seq: z.number().int().positive().describe('目标锚点消息的 seq 序号'),
+        direction: z
+          .enum(['forward', 'backward'])
+          .optional()
+          .describe('可选翻页方向：forward 往后追更新消息，backward 往前翻更早消息；省略则返回 seq 前后上下文'),
+        cursor: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe('可选游标（来自上次返回的 nextCursor 或 prevCursor）；指定 direction 但省略时默认从 seq 开始'),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_MESSAGES_PER_FETCH)
+          .optional()
+          .describe('仅在指定 direction 时生效，最多连续拉取的条数，默认 40，最多 120'),
       }),
-      execute: async ({ scene, uin, seq }, { abortSignal }) => {
+      execute: async ({ scene, uin, seq, direction, cursor, limit = 40 }, { abortSignal }) => {
         const target: Peer | undefined = scene && typeof uin === 'number' ? { scene, uin } : activePeer;
         if (!target) {
           throw new Error('缺少会话标识（scene 与 uin）。');
         }
-        const page = await ctx.chat.getMessagesAround(target, seq, { signal: abortSignal });
-        const speakers = speakerRegistry.resolveForBatch(page.messages);
-        const bodyLines = formatCompactMessageLines(page.messages, {
+
+        let collected: ChatMessage[] = [];
+        let hasOlder = false;
+        let hasNewer = false;
+        let prevCursor: number | null = null;
+        let nextCursor: number | null = null;
+
+        if (!direction) {
+          const page = await ctx.chat.getMessagesAround(target, seq, { signal: abortSignal });
+          collected = page.messages;
+          hasOlder = page.hasOlder;
+          hasNewer = page.hasNewer;
+          prevCursor = page.prevCursor;
+          nextCursor = page.nextCursor;
+        } else if (direction === 'forward') {
+          let currentCursor: number | null = cursor ?? seq;
+          let pages = 0;
+          hasOlder = true;
+          while (collected.length < limit && currentCursor !== null && pages < 5) {
+            const page = await ctx.chat.getMessagesAround(target, seq, {
+              cursor: currentCursor,
+              direction: 'forward',
+              signal: abortSignal,
+            });
+            pages += 1;
+            hasNewer = page.hasNewer;
+            nextCursor = page.nextCursor;
+            if (page.messages.length === 0) break;
+            collected.push(...page.messages);
+            if (!page.hasNewer || !page.nextCursor || page.nextCursor === currentCursor) break;
+            currentCursor = page.nextCursor;
+          }
+          collected = collected.slice(0, limit);
+          if (collected.length > 0 && collected.length >= limit) {
+            const lastSeq = collected.at(-1)?.seq;
+            if (lastSeq) {
+              nextCursor = lastSeq;
+            }
+          }
+        } else {
+          let currentCursor: number | null = cursor ?? seq;
+          let pages = 0;
+          hasNewer = true;
+          while (collected.length < limit && currentCursor !== null && pages < 5) {
+            const page = await ctx.chat.getMessagesAround(target, seq, {
+              cursor: currentCursor,
+              direction: 'backward',
+              signal: abortSignal,
+            });
+            pages += 1;
+            hasOlder = page.hasOlder;
+            prevCursor = page.prevCursor;
+            if (page.messages.length === 0) break;
+            collected.unshift(...page.messages);
+            if (!page.hasOlder || !page.prevCursor || page.prevCursor === currentCursor) break;
+            currentCursor = page.prevCursor;
+          }
+          if (collected.length > limit) {
+            collected = collected.slice(-limit);
+            const firstSeq = collected[0]?.seq;
+            if (firstSeq) {
+              prevCursor = firstSeq;
+              hasOlder = true;
+            }
+          }
+        }
+
+        const speakers = speakerRegistry.resolveForBatch(collected);
+        const bodyLines = formatCompactMessageLines(collected, {
           activePeer,
           mediaRefs,
           forwardRefs,
@@ -1611,14 +1771,125 @@ export function createCeciliaReadOnlyTools(
           speakerLabels: speakers.labels,
         });
 
+        const modeLabel =
+          direction === 'forward'
+            ? `向后追更(锚点=#${seq})`
+            : direction === 'backward'
+              ? `向前翻页(锚点=#${seq})`
+              : `锚点=#${seq}`;
+        const cursorBits = [
+          `hasOlder=${hasOlder}${prevCursor !== null ? ` prevCursor=${prevCursor}` : ''}`,
+          `hasNewer=${hasNewer}${nextCursor !== null ? ` nextCursor=${nextCursor}` : ''}`,
+        ].join(' | ');
         const headerLines = [
-          `会话: ${target.scene}/${target.uin} | 锚点=#${seq} | ${page.messages.length}条 | hasOlder=${page.hasOlder} hasNewer=${page.hasNewer}`,
+          `会话: ${target.scene}/${target.uin} | ${modeLabel} | ${collected.length}条 | ${cursorBits}`,
         ];
         if (speakers.headerLine) headerLines.push(speakers.headerLine);
 
         return {
           targetSeq: seq,
-          count: page.messages.length,
+          direction: direction ?? 'around',
+          count: collected.length,
+          formatted: `${headerLines.join('\n')}\n\n${bodyLines.join('\n')}`,
+        };
+      },
+      toModelOutput: ({ output }) => ({ type: 'text', value: output.formatted }),
+    }),
+
+    get_messages_in_range: tool({
+      description:
+        '按日期或时间区间直接拉取指定会话的聊天记录（如昨天全天、某天下午 2 点到 6 点），无需从最新逐页盲翻。支持 YYYY-MM-DD、YYYY-MM-DD HH:mm 或 Unix 时间戳，按时间升序返回。',
+      inputSchema: z.object({
+        scene: sceneSchema.optional().describe('会话类型：friend / group / dataline；省略默认当前会话'),
+        uin: z.number().int().optional().describe('好友 QQ 号或群号；省略默认当前会话'),
+        startTime: z
+          .union([z.number(), z.string()])
+          .describe('起始时间（含），如 "2026-12-30"、"2026-12-30 14:00" 或 Unix 时间戳（秒）'),
+        endTime: z
+          .union([z.number(), z.string()])
+          .optional()
+          .describe('结束时间（含），如 "2026-12-30" 或 "2026-12-30 18:00"；省略默认到当前时间'),
+        senderUin: z.number().int().optional().describe('可选：仅查看该发送者 QQ 号在该时间段的发言'),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_RANGE_MESSAGES_PER_FETCH)
+          .optional()
+          .describe(`单次最多返回条数，默认 80，最多 ${MAX_RANGE_MESSAGES_PER_FETCH}`),
+        cursorTime: z.number().int().optional().describe('可选续页游标时间（来自上次返回的 nextCursorTime）'),
+        cursorId: z.number().int().positive().optional().describe('可选续页游标 ID（来自上次返回的 nextCursorId）'),
+      }),
+      execute: async (
+        { scene, uin, startTime, endTime, senderUin, limit = 80, cursorTime, cursorId },
+        { abortSignal },
+      ) => {
+        const target: Peer | undefined = scene && typeof uin === 'number' ? { scene, uin } : activePeer;
+        if (!target) {
+          throw new Error('缺少会话标识（scene 与 uin），请先通过 list_conversations 查找到目标会话。');
+        }
+
+        const startSec = parseFlexibleTimeSeconds(startTime, 'start');
+        const endSec =
+          endTime !== undefined ? parseFlexibleTimeSeconds(endTime, 'end') : Math.floor(Date.now() / 1000) + 60;
+        if (endSec <= startSec) {
+          throw new Error('结束时间必须晚于起始时间。');
+        }
+
+        const collectedDesc: MessageSearchHit[] = [];
+        let cursor: { time: number; id: number } | null =
+          cursorTime !== undefined && cursorId !== undefined ? { time: cursorTime, id: cursorId } : null;
+        let hasMore = false;
+        let nextCursor: { time: number; id: number } | null = null;
+        let pages = 0;
+
+        while (collectedDesc.length < limit && pages < 5) {
+          const remaining = limit - collectedDesc.length;
+          const page = await ctx.chat.searchMessages({
+            peer: target,
+            query: '',
+            type: 'all',
+            startTime: startSec,
+            endTime: endSec,
+            senderUins: typeof senderUin === 'number' ? [senderUin] : undefined,
+            cursor,
+            limit: Math.min(50, remaining),
+            signal: abortSignal,
+          });
+          pages += 1;
+          collectedDesc.push(...page.items);
+          nextCursor = page.nextCursor;
+          hasMore = Boolean(page.nextCursor);
+          if (!page.nextCursor || page.items.length === 0) break;
+          cursor = page.nextCursor;
+        }
+
+        const messages = collectedDesc.reverse().map(searchHitToChatMessage);
+        const conv = await ctx.chat.getConversation(target, abortSignal);
+        const conversationName = sanitizeInlineName(conv?.name, String(target.uin));
+        const speakers = speakerRegistry.resolveForBatch(messages);
+        const bodyLines = formatCompactMessageLines(messages, {
+          activePeer,
+          mediaRefs,
+          forwardRefs,
+          fileRefs,
+          speakerLabels: speakers.labels,
+        });
+
+        const rangeLabel = `${formatTimestamp(startSec)} ~ ${formatTimestamp(Math.max(startSec, endSec - 1))}`;
+        const moreLabel =
+          hasMore && nextCursor
+            ? `hasMore=true nextCursorTime=${nextCursor.time} nextCursorId=${nextCursor.id}`
+            : 'hasMore=false';
+        const headerLines = [
+          `会话: ${conversationName} (${target.scene}/${target.uin}) | 区间: ${rangeLabel} | ${messages.length}条 | ${moreLabel}`,
+        ];
+        if (speakers.headerLine) headerLines.push(speakers.headerLine);
+
+        return {
+          conversationName,
+          count: messages.length,
+          hasMore,
           formatted: `${headerLines.join('\n')}\n\n${bodyLines.join('\n')}`,
         };
       },
@@ -2111,8 +2382,12 @@ export function summarizeToolResult(toolName: string, output: unknown): string {
       return `找到 ${String(obj.totalMatched ?? 0)} 个会话`;
     case 'get_recent_messages':
       return `读取 ${String(obj.conversationName ?? '')} 的 ${String(obj.count ?? 0)} 条消息`;
-    case 'get_messages_around':
-      return `读取 seq=${String(obj.targetSeq ?? '')} 周边 ${String(obj.count ?? 0)} 条消息`;
+    case 'get_messages_around': {
+      const dir = obj.direction === 'forward' ? '后续' : obj.direction === 'backward' ? '更早' : '周边';
+      return `读取 seq=${String(obj.targetSeq ?? '')} ${dir} ${String(obj.count ?? 0)} 条消息`;
+    }
+    case 'get_messages_in_range':
+      return `读取 ${String(obj.conversationName ?? '')} 区间内 ${String(obj.count ?? 0)} 条消息`;
     case 'search_messages':
       return `命中 ${String(obj.count ?? 0)} 条消息`;
     case 'list_friends':

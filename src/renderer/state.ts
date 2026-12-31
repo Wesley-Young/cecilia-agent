@@ -143,6 +143,7 @@ export const TOOL_LABELS: Record<string, string> = {
   list_conversations: '读取会话列表',
   get_recent_messages: '查看最近消息',
   get_messages_around: '查看消息上下文',
+  get_messages_in_range: '按时间查看消息',
   search_messages: '搜索聊天记录',
   list_friends: '查询好友列表',
   list_groups: '查询群聊列表',
