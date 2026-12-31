@@ -18,6 +18,7 @@ import { tool } from 'ai';
 import { z } from 'zod';
 
 import { buildConversationStatsReport } from './stats.ts';
+import { fetchWebPage } from './web-page.ts';
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
@@ -28,9 +29,10 @@ const MAX_RANGE_MESSAGES_PER_FETCH = 150;
 const MAX_STATS_SAMPLE_MESSAGES = 500;
 const MAX_FORWARD_MESSAGES_PER_FETCH = 100;
 const DEEPSEEK_WEB_SEARCH_URL = 'https://api.deepseek.com/v1/tools/search';
-const DEEPSEEK_WEB_FETCH_URL = 'https://api.deepseek.com/v1/tools/fetch';
 const MAX_WEB_SEARCH_QUERY_CHARS = 128;
-const MAX_WEB_FETCH_URL_CHARS = 8_192;
+const WEB_FETCH_TIMEOUT_MS = 20_000;
+const WEB_FETCH_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const WEB_FETCH_MAX_REDIRECTS = 5;
 const DEFAULT_WEB_FETCH_MAX_CHARS = 16_000;
 const MAX_WEB_FETCH_MAX_CHARS = 32_000;
 
@@ -1357,7 +1359,9 @@ function matchesKeyword(query: string | undefined, fields: readonly (string | nu
 }
 
 export interface CreateCeciliaToolsOptions {
-  /** DeepSeek API key enabling `web_search` and `web_fetch` via `api.deepseek.com/v1/tools/*`. */
+  /** Enable local built-in `web_fetch` tool (defaults to `true`). */
+  webFetchEnabled?: boolean;
+  /** DeepSeek API key enabling `web_search` via `api.deepseek.com/v1/tools/search`. */
   webToolsApiKey?: string;
   /** Optional shared tool runtime so pre-attached selected messages register media/forward refs for subsequent tool calls. */
   runtime?: CeciliaToolRuntime;
@@ -1536,6 +1540,7 @@ export function createCeciliaReadOnlyTools(
 ) {
   const runtime = options.runtime ?? createCeciliaToolRuntime(ctx, activePeer);
   const { mediaRefs, forwardRefs, fileRefs, nestedCounter, speakerRegistry } = runtime;
+  const webFetchEnabled = options.webFetchEnabled !== false;
   const webToolsApiKey = options.webToolsApiKey?.trim() || undefined;
 
   return {
@@ -2419,6 +2424,34 @@ export function createCeciliaReadOnlyTools(
       toModelOutput: ({ output }) => ({ type: 'text', value: output.formatted }),
     }),
 
+    ...(webFetchEnabled
+      ? {
+          web_fetch: tool({
+            description:
+              '直接打开并读取指定 http/https 网页链接的正文内容（支持 HTML 正文提取、JSON、XML、Markdown、CSV 与纯文本），适合解读聊天记录或搜索结果中的文章、博客、文档与项目页面。',
+            inputSchema: z.object({
+              url: z.string().min(1).describe('要读取的 http 或 https 网页链接'),
+              maxChars: z
+                .number()
+                .int()
+                .min(500)
+                .max(MAX_WEB_FETCH_MAX_CHARS)
+                .optional()
+                .describe(`最多返回的正文字符数，默认 ${DEFAULT_WEB_FETCH_MAX_CHARS}，最多 ${MAX_WEB_FETCH_MAX_CHARS}`),
+            }),
+            execute: async ({ url, maxChars = DEFAULT_WEB_FETCH_MAX_CHARS }, { abortSignal }) => {
+              return await fetchWebPage(ctx, url, {
+                timeoutMs: WEB_FETCH_TIMEOUT_MS,
+                maxResponseBytes: WEB_FETCH_MAX_RESPONSE_BYTES,
+                maxContentLength: maxChars,
+                maxRedirects: WEB_FETCH_MAX_REDIRECTS,
+                signal: abortSignal,
+              });
+            },
+          }),
+        }
+      : {}),
+
     ...(webToolsApiKey
       ? {
           web_search: tool({
@@ -2472,61 +2505,6 @@ export function createCeciliaReadOnlyTools(
                     summary,
                   };
                 }),
-              };
-            },
-          }),
-
-          web_fetch: tool({
-            description:
-              '使用 DeepSeek 网页抓取接口读取指定 http/https 链接的正文（返回清洗后的 Markdown），适合解读聊天记录或搜索结果中的文章、博客、文档与项目页面。',
-            inputSchema: z.object({
-              url: z.string().min(1).describe('要读取的 http 或 https 网页链接'),
-              maxChars: z
-                .number()
-                .int()
-                .min(500)
-                .max(MAX_WEB_FETCH_MAX_CHARS)
-                .optional()
-                .describe(`最多返回的正文字符数，默认 ${DEFAULT_WEB_FETCH_MAX_CHARS}，最多 ${MAX_WEB_FETCH_MAX_CHARS}`),
-            }),
-            execute: async ({ url, maxChars = DEFAULT_WEB_FETCH_MAX_CHARS }, { abortSignal }) => {
-              const trimmedUrl = url.trim();
-              if (!trimmedUrl || trimmedUrl.length > MAX_WEB_FETCH_URL_CHARS) {
-                throw new Error('无效的网页链接长度。');
-              }
-
-              let parsedUrl: URL;
-              try {
-                parsedUrl = new URL(trimmedUrl);
-              } catch {
-                throw new Error(`无效的网页链接：${trimmedUrl}`);
-              }
-              if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-                throw new Error('仅支持读取 http 或 https 链接。');
-              }
-              if (parsedUrl.username || parsedUrl.password) {
-                throw new Error('不支持包含认证凭据的链接。');
-              }
-
-              const payload = await callDeepSeekWebTool<{ title?: string; content?: string }>(
-                ctx,
-                DEEPSEEK_WEB_FETCH_URL,
-                webToolsApiKey,
-                { url: parsedUrl.href },
-                25_000,
-                abortSignal,
-              );
-
-              const rawContent = typeof payload.content === 'string' ? payload.content.trim() : '';
-              const truncated = rawContent.length > maxChars;
-              const content = truncated ? rawContent.slice(0, maxChars) : rawContent;
-
-              return {
-                url: parsedUrl.href,
-                title: typeof payload.title === 'string' ? payload.title.trim() : '',
-                totalChars: rawContent.length,
-                truncated,
-                content,
               };
             },
           }),

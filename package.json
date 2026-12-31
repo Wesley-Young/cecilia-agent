@@ -24,7 +24,10 @@
     "@ai-sdk/google": "^4.0.150",
     "@ai-sdk/openai": "^4.0.145",
     "@ai-sdk/openai-compatible": "^3.0.112",
+    "@mozilla/readability": "^0.6.0",
     "ai": "^7.1.23",
+    "ipaddr.js": "^2.5.0",
+    "linkedom": "^0.18.15",
     "lucide-react": "^1.97.0",
     "marked": "^18.4.5",
     "zod": "^4.6.7"

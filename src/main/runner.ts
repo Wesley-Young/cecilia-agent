@@ -1085,7 +1085,11 @@ export class AgentRunner {
 
       const webToolsApiKey = await this.store.resolveWebToolsApiKey();
       const toolRuntime = createCeciliaToolRuntime(this.ctx, boundPeer);
-      const tools = createCeciliaReadOnlyTools(this.ctx, boundPeer, { webToolsApiKey, runtime: toolRuntime });
+      const tools = createCeciliaReadOnlyTools(this.ctx, boundPeer, {
+        webFetchEnabled: settings.webFetchEnabled,
+        webToolsApiKey,
+        runtime: toolRuntime,
+      });
       const system = buildSystemPrompt(this.ctx, settings, boundPeer, boundPeerTitle);
       const selectedContextBlock =
         userMessage.selectedMessages && userMessage.selectedMessages.messageIds.length > 0

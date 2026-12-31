@@ -293,6 +293,14 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
     }
   };
 
+  const handleToggleWebFetch = async (enabled: boolean) => {
+    try {
+      await ctx.rpc.mutate('settings.update', { webFetchEnabled: enabled });
+    } catch (error) {
+      toast.danger(error instanceof Error ? error.message : '更新失败');
+    }
+  };
+
   const handleToggleWebTools = async (enabled: boolean) => {
     try {
       await ctx.rpc.mutate('settings.update', { webToolsEnabled: enabled });
@@ -387,7 +395,24 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
       <Card className="cag-provider-card">
         <div className="cag-provider-main">
           <div className="cag-provider-head">
-            <span className="cag-provider-name">DeepSeek 联网搜索与网页读取</span>
+            <span className="cag-provider-name">网页内容读取</span>
+          </div>
+          <div className="cag-web-sub">直接抓取并提取聊天或搜索结果中的网页正文，无需额外密钥</div>
+        </div>
+        <div className="cag-provider-actions">
+          <Switch
+            size="sm"
+            isSelected={state.settings.webFetchEnabled}
+            aria-label="启用网页内容读取"
+            onChange={(selected) => void handleToggleWebFetch(selected)}
+          />
+        </div>
+      </Card>
+
+      <Card className="cag-provider-card">
+        <div className="cag-provider-main">
+          <div className="cag-provider-head">
+            <span className="cag-provider-name">DeepSeek 联网搜索</span>
           </div>
           <div className="cag-web-sub">{webKeySourceText}</div>
         </div>
@@ -395,14 +420,14 @@ export function SettingsPanel({ ctx }: { ctx: RendererExtensionContext }) {
           <Switch
             size="sm"
             isSelected={state.settings.webToolsEnabled}
-            aria-label="启用 DeepSeek 联网搜索与网页读取"
+            aria-label="启用 DeepSeek 联网搜索"
             onChange={(selected) => void handleToggleWebTools(selected)}
           />
         </div>
       </Card>
 
       <TextField
-        label="独立 API Key（可选）"
+        label="DeepSeek 搜索独立 API Key（可选）"
         type="password"
         value={webApiKey}
         onChange={setWebApiKey}

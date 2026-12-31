@@ -22,7 +22,9 @@ export interface AgentSettings {
   lastProviderId: string;
   lastModelId: string;
   systemPrompt: string;
-  /** Enable DeepSeek Web Search & Web Fetch tools (`api.deepseek.com/v1/tools/*`). */
+  /** Enable local built-in web page fetching (`web_fetch`, no API key required). */
+  webFetchEnabled: boolean;
+  /** Enable DeepSeek Web Search tool (`api.deepseek.com/v1/tools/search`). */
   webToolsEnabled: boolean;
 }
 
@@ -305,5 +307,6 @@ export const DEFAULT_AGENT_SETTINGS: AgentSettings = {
   lastProviderId: '',
   lastModelId: '',
   systemPrompt: '',
+  webFetchEnabled: true,
   webToolsEnabled: false,
 };

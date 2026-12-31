@@ -159,6 +159,7 @@ export class AgentStore {
       ...DEFAULT_AGENT_SETTINGS,
       ...stored,
       systemPrompt: typeof stored?.systemPrompt === 'string' ? stored.systemPrompt : '',
+      webFetchEnabled: typeof stored?.webFetchEnabled === 'boolean' ? stored.webFetchEnabled : true,
       webToolsEnabled: Boolean(stored?.webToolsEnabled),
     };
   }
@@ -278,6 +279,8 @@ export class AgentStore {
       ...current,
       ...settingsPatch,
       systemPrompt: typeof settingsPatch.systemPrompt === 'string' ? settingsPatch.systemPrompt : current.systemPrompt,
+      webFetchEnabled:
+        typeof settingsPatch.webFetchEnabled === 'boolean' ? settingsPatch.webFetchEnabled : current.webFetchEnabled,
       webToolsEnabled:
         typeof settingsPatch.webToolsEnabled === 'boolean' ? settingsPatch.webToolsEnabled : current.webToolsEnabled,
     };
