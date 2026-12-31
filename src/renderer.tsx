@@ -104,6 +104,37 @@ export default defineRendererPlugin({
       ),
     });
 
+    ctx.slots.register('chat.selection.actions', {
+      id: 'ask-copilot-selection',
+      priority: 30,
+      render: ({ conversation, selectedIds, exitSelection }) => (
+        <Button
+          variant="secondary"
+          size="sm"
+          isDisabled={selectedIds.length === 0}
+          onPress={() => {
+            if (selectedIds.length === 0) return;
+            const ids = [...selectedIds];
+            exitSelection();
+            ctx.workspace.openSidePanel(SIDE_PANEL_ID);
+            dispatchPendingPrompt({
+              target: 'chat',
+              peer: conversation.peer,
+              peerTitle: conversation.name,
+              prompt: `帮我看看这 ${ids.length} 条选中消息，梳理重点并加上跳转链接。`,
+              selectedMessages: {
+                peer: conversation.peer,
+                peerTitle: conversation.name,
+                messageIds: ids,
+              },
+            });
+          }}
+        >
+          <Bot size={15} aria-hidden="true" />问 Copilot
+        </Button>
+      ),
+    });
+
     // 4. Command palette shortcuts.
     ctx.commands.register({
       id: 'open-workspace',

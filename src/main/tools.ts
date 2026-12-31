@@ -884,6 +884,141 @@ function matchesKeyword(query: string | undefined, fields: readonly (string | nu
 export interface CreateCeciliaToolsOptions {
   /** DeepSeek API key enabling `web_search` and `web_fetch` via `api.deepseek.com/v1/tools/*`. */
   webToolsApiKey?: string;
+  /** Optional shared tool runtime so pre-attached selected messages register media/forward refs for subsequent tool calls. */
+  runtime?: CeciliaToolRuntime;
+}
+
+export interface CeciliaToolRuntime {
+  readonly mediaRefs: Map<string, ReadableMediaTarget>;
+  readonly forwardRefs: Map<string, string>;
+  readonly nestedCounter: NestedRefCounter;
+  readonly speakerRegistry: SpeakerRegistry;
+  formatSelectedMessagesBlock(
+    peer: Peer,
+    peerTitle: string | undefined,
+    messageIds: readonly number[],
+    signal?: AbortSignal,
+  ): Promise<string | null>;
+}
+
+const MAX_SELECTION_HISTORY_PAGES = 25;
+const MAX_SELECTION_SEARCH_PAGES = 10;
+
+async function resolveSelectedMessages(
+  ctx: MainExtensionContext,
+  peer: Peer,
+  messageIds: readonly number[],
+  signal?: AbortSignal,
+): Promise<ChatMessage[]> {
+  const uniqueIds = Array.from(new Set(messageIds.filter((id) => Number.isInteger(id) && id > 0)));
+  if (uniqueIds.length === 0) return [];
+
+  const targetSet = new Set(uniqueIds);
+  const found = new Map<number, ChatMessage>();
+
+  let cursor: number | null = null;
+  let hasMore = true;
+  let pages = 0;
+
+  while (found.size < targetSet.size && hasMore && pages < MAX_SELECTION_HISTORY_PAGES) {
+    const page = await ctx.chat.getMessages(peer, { cursor, signal });
+    pages += 1;
+    if (page.messages.length === 0) break;
+    for (const msg of page.messages) {
+      if (targetSet.has(msg.id)) {
+        found.set(msg.id, msg);
+      }
+    }
+    hasMore = page.hasMore;
+    cursor = page.nextCursor;
+    if (!cursor) break;
+  }
+
+  // Fallback to search index scan when user selected older messages beyond recent history pages.
+  if (found.size < targetSet.size) {
+    let searchCursor: { time: number; id: number } | null = null;
+    let searchPages = 0;
+    while (found.size < targetSet.size && searchPages < MAX_SELECTION_SEARCH_PAGES) {
+      const page = await ctx.chat.searchMessages({
+        peer,
+        query: '',
+        limit: 50,
+        cursor: searchCursor,
+        signal,
+      });
+      searchPages += 1;
+      if (page.items.length === 0) break;
+      for (const hit of page.items) {
+        if (targetSet.has(hit.id) && !found.has(hit.id)) {
+          found.set(hit.id, {
+            id: hit.id,
+            peer: hit.peer,
+            seq: hit.seq,
+            anchorSeq: hit.seq,
+            time: hit.time,
+            sender: hit.sender,
+            segments: hit.segments,
+            outgoing: hit.outgoing,
+            status: 'sent',
+            reactions: [],
+            recalledBy: null,
+          });
+        }
+      }
+      searchCursor = page.nextCursor;
+      if (!searchCursor) break;
+    }
+  }
+
+  const ordered = Array.from(found.values());
+  ordered.sort((a, b) => a.time - b.time || (a.seq ?? a.id) - (b.seq ?? b.id));
+  return ordered;
+}
+
+export function createCeciliaToolRuntime(ctx: MainExtensionContext, activePeer?: Peer): CeciliaToolRuntime {
+  const mediaRefs = new Map<string, ReadableMediaTarget>();
+  const forwardRefs = new Map<string, string>();
+  const nestedCounter: NestedRefCounter = { img: 0, mface: 0, fwd: 0 };
+  const speakerRegistry = new SpeakerRegistry(ctx.account.getSnapshot().self?.uin);
+
+  return {
+    mediaRefs,
+    forwardRefs,
+    nestedCounter,
+    speakerRegistry,
+    async formatSelectedMessagesBlock(peer, peerTitle, messageIds, signal) {
+      const messages = await resolveSelectedMessages(ctx, peer, messageIds, signal);
+      if (messages.length === 0) return null;
+
+      let conversationName = peerTitle?.trim() || '';
+      if (!conversationName) {
+        const conv = await ctx.chat.getConversation(peer, signal);
+        conversationName = sanitizeInlineName(conv?.name, String(peer.uin));
+      } else {
+        conversationName = sanitizeInlineName(conversationName, String(peer.uin));
+      }
+
+      const speakers = speakerRegistry.resolveForBatch(messages);
+      const bodyLines = formatCompactMessageLines(messages, {
+        activePeer,
+        mediaRefs,
+        forwardRefs,
+        speakerLabels: speakers.labels,
+      });
+
+      const requestedCount = new Set(messageIds.filter((id) => Number.isInteger(id) && id > 0)).size;
+      const countSummary =
+        messages.length < requestedCount
+          ? `已读取 ${messages.length}/${requestedCount} 条选中消息`
+          : `共 ${messages.length} 条选中消息`;
+      const headerLines = [
+        `[用户多选的聊天记录上下文]`,
+        `会话: ${conversationName} (${peer.scene}/${peer.uin}) | ${countSummary}`,
+      ];
+      if (speakers.headerLine) headerLines.push(speakers.headerLine);
+      return `${headerLines.join('\n')}\n\n${bodyLines.join('\n')}`;
+    },
+  };
 }
 
 async function callDeepSeekWebTool<T>(
@@ -932,10 +1067,8 @@ export function createCeciliaReadOnlyTools(
   activePeer?: Peer,
   options: CreateCeciliaToolsOptions = {},
 ) {
-  const mediaRefs = new Map<string, ReadableMediaTarget>();
-  const forwardRefs = new Map<string, string>();
-  const nestedCounter: NestedRefCounter = { img: 0, mface: 0, fwd: 0 };
-  const speakerRegistry = new SpeakerRegistry(ctx.account.getSnapshot().self?.uin);
+  const runtime = options.runtime ?? createCeciliaToolRuntime(ctx, activePeer);
+  const { mediaRefs, forwardRefs, nestedCounter, speakerRegistry } = runtime;
   const webToolsApiKey = options.webToolsApiKey?.trim() || undefined;
 
   return {

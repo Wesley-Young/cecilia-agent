@@ -72,6 +72,7 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
     triggerId: string;
     prompt: string;
     attachments?: PendingPromptRequest['attachments'];
+    selectedMessages?: PendingPromptRequest['selectedMessages'];
   } | null>(null);
 
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -159,6 +160,7 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
         triggerId: queued.id,
         prompt: queued.prompt,
         attachments: queued.attachments,
+        selectedMessages: queued.selectedMessages,
       });
     }
     return subscribePendingPrompts((req) => {
@@ -169,6 +171,7 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
           triggerId: consumed.id,
           prompt: consumed.prompt,
           attachments: consumed.attachments,
+          selectedMessages: consumed.selectedMessages,
         });
       }
     });

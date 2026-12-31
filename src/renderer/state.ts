@@ -3,7 +3,13 @@ import { peerKey } from '@acidify/cecilia-plugin-sdk/model';
 import type { RendererExtensionContext } from '@acidify/cecilia-plugin-sdk/renderer';
 import { useEffect, useState } from 'react';
 
-import type { AgentImageAttachment, AgentStateSnapshot, AgentStreamEvent, PublicProviderConfig } from '../types.ts';
+import type {
+  AgentImageAttachment,
+  AgentSelectedMessagesRef,
+  AgentStateSnapshot,
+  AgentStreamEvent,
+  PublicProviderConfig,
+} from '../types.ts';
 
 export interface PendingPromptRequest {
   id: string;
@@ -12,6 +18,7 @@ export interface PendingPromptRequest {
   peerTitle?: string;
   prompt: string;
   attachments?: AgentImageAttachment[];
+  selectedMessages?: AgentSelectedMessagesRef;
 }
 
 type PromptListener = (req: PendingPromptRequest) => void;

@@ -48,6 +48,12 @@ export interface AgentImageAttachment {
   label?: string;
 }
 
+export interface AgentSelectedMessagesRef {
+  peer: Peer;
+  peerTitle?: string;
+  messageIds: number[];
+}
+
 export interface AgentToolCallRecord {
   toolCallId: string;
   toolName: string;
@@ -95,6 +101,7 @@ export interface AgentMessage {
   /** Chronological timeline parts for multi-step assistant turns. */
   parts?: AgentMessagePart[];
   attachments?: AgentImageAttachment[];
+  selectedMessages?: AgentSelectedMessagesRef;
   modelLabel?: string;
   usage?: AgentUsage;
   error?: string;
@@ -160,6 +167,7 @@ export interface RunAgentInput {
   peer?: Peer;
   peerTitle?: string;
   attachments?: AgentImageAttachment[];
+  selectedMessages?: AgentSelectedMessagesRef;
 }
 
 export interface RunAgentOutput {

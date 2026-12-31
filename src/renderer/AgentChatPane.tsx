@@ -11,6 +11,7 @@ import {
   ChevronRight,
   Copy,
   Image as ImageIcon,
+  MessagesSquare,
   RotateCcw,
   Square,
   Wrench,
@@ -23,6 +24,7 @@ import {
   type AgentImageAttachment,
   type AgentMessage,
   type AgentMessagePart,
+  type AgentSelectedMessagesRef,
   type AgentSession,
   type AgentStateSnapshot,
   type AgentStreamEvent,
@@ -61,6 +63,7 @@ export interface AgentChatPaneProps {
     triggerId: string;
     prompt: string;
     attachments?: AgentImageAttachment[];
+    selectedMessages?: AgentSelectedMessagesRef;
   } | null;
   onExternalTriggerConsumed?: (triggerId: string) => void;
 }
@@ -602,9 +605,16 @@ const UserFeedRow = memo(function UserFeedRow({
         <span className="cag-feed-time">{formatClockTime(message.createdAt)}</span>
       </div>
       <div className="cag-feed-body">
-        {message.attachments && message.attachments.length > 0 ? (
+        {(message.attachments && message.attachments.length > 0) ||
+        (message.selectedMessages && message.selectedMessages.messageIds.length > 0) ? (
           <div className="cag-msg-attachments">
-            {message.attachments.map((att) => (
+            {message.selectedMessages && message.selectedMessages.messageIds.length > 0 ? (
+              <span className="cag-attachment-tag">
+                <MessagesSquare size={12} />
+                <span>已选 {message.selectedMessages.messageIds.length} 条消息</span>
+              </span>
+            ) : null}
+            {message.attachments?.map((att) => (
               <span
                 key={`${message.id}-att-${att.fileId ?? att.url ?? att.label ?? att.kind}`}
                 className="cag-attachment-tag"
@@ -776,6 +786,7 @@ export function AgentChatPane({
   const [draft, setDraft] = useState('');
   const [caretPos, setCaretPos] = useState(0);
   const [pendingAttachments, setPendingAttachments] = useState<AgentImageAttachment[]>([]);
+  const [pendingSelectedMessages, setPendingSelectedMessages] = useState<AgentSelectedMessagesRef | null>(null);
   const [activeRun, setActiveRun] = useState<{ runId: string; assistantMessageId: string } | null>(null);
   const [manualCompacting, setManualCompacting] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
@@ -850,6 +861,7 @@ export function AgentChatPane({
     }
     setSendError(undefined);
     setPendingAttachments([]);
+    setPendingSelectedMessages(null);
     setManualCompacting(false);
     setSlashDismissed(false);
     setSlashIndex(0);
@@ -1114,7 +1126,7 @@ export function AgentChatPane({
   }, [ctx, sessionId, schedulePinBottom]);
 
   const sendPrompt = useCallback(
-    async (text: string, attachments?: AgentImageAttachment[]) => {
+    async (text: string, attachments?: AgentImageAttachment[], selectedMessages?: AgentSelectedMessagesRef) => {
       const trimmed = text.trim();
       if (!trimmed || !session || activeRun) return;
       if (!selectedModel) {
@@ -1134,6 +1146,7 @@ export function AgentChatPane({
         peer: peer ?? session.peer,
         peerTitle: peerTitle ?? session.peerTitle,
         attachments,
+        selectedMessages,
       };
 
       try {
@@ -1182,23 +1195,29 @@ export function AgentChatPane({
     el.style.height = `${Math.min(120, Math.max(28, el.scrollHeight))}px`;
   }, [draft]);
 
-  const fillPrompt = useCallback((text: string, attachments?: AgentImageAttachment[]) => {
-    setDraft(text);
-    setAtDismissedStart(null);
-    setSlashDismissed(false);
-    if (attachments && attachments.length > 0) {
-      setPendingAttachments(attachments);
-    }
-    window.requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (!el) return;
-      el.focus();
-      const slotIndex = el.value.indexOf('「」');
-      const caret = slotIndex >= 0 ? slotIndex + 1 : el.value.length;
-      el.setSelectionRange(caret, caret);
-      setCaretPos(caret);
-    });
-  }, []);
+  const fillPrompt = useCallback(
+    (text: string, attachments?: AgentImageAttachment[], selectedMessages?: AgentSelectedMessagesRef) => {
+      setDraft(text);
+      setAtDismissedStart(null);
+      setSlashDismissed(false);
+      if (attachments && attachments.length > 0) {
+        setPendingAttachments(attachments);
+      }
+      if (selectedMessages && selectedMessages.messageIds.length > 0) {
+        setPendingSelectedMessages(selectedMessages);
+      }
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        const slotIndex = el.value.indexOf('「」');
+        const caret = slotIndex >= 0 ? slotIndex + 1 : el.value.length;
+        el.setSelectionRange(caret, caret);
+        setCaretPos(caret);
+      });
+    },
+    [],
+  );
 
   // Consume external prompt triggers (from context menus) by populating the input box without auto-sending.
   useEffect(() => {
@@ -1206,7 +1225,7 @@ export function AgentChatPane({
     if (consumedTriggerRef.current === externalTrigger.triggerId) return;
     consumedTriggerRef.current = externalTrigger.triggerId;
     onExternalTriggerConsumed?.(externalTrigger.triggerId);
-    fillPrompt(externalTrigger.prompt, externalTrigger.attachments);
+    fillPrompt(externalTrigger.prompt, externalTrigger.attachments, externalTrigger.selectedMessages);
   }, [externalTrigger, loading, fillPrompt, onExternalTriggerConsumed]);
 
   const handleStop = () => {
@@ -1262,6 +1281,7 @@ export function AgentChatPane({
       if (!session || isBusy) return;
       setDraft('');
       setPendingAttachments([]);
+      setPendingSelectedMessages(null);
       setSendError(undefined);
       setSlashDismissed(false);
       setSlashIndex(0);
@@ -1321,9 +1341,11 @@ export function AgentChatPane({
     }
     const content = draft;
     const attachments = pendingAttachments.length > 0 ? pendingAttachments : undefined;
+    const selectedMessages = pendingSelectedMessages ?? undefined;
     setDraft('');
     setPendingAttachments([]);
-    void sendPrompt(content, attachments);
+    setPendingSelectedMessages(null);
+    void sendPrompt(content, attachments, selectedMessages);
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1497,8 +1519,22 @@ export function AgentChatPane({
 
       <div className="cag-prompt-bar">
         {sendError ? <div className="cag-inline-error">{sendError}</div> : null}
-        {pendingAttachments.length > 0 ? (
+        {pendingAttachments.length > 0 || pendingSelectedMessages ? (
           <div className="cag-pending-attachments">
+            {pendingSelectedMessages ? (
+              <span className="cag-attachment-tag">
+                <MessagesSquare size={12} />
+                <span>已选 {pendingSelectedMessages.messageIds.length} 条消息</span>
+                <button
+                  type="button"
+                  className="cag-attachment-remove"
+                  aria-label="移除选中消息"
+                  onClick={() => setPendingSelectedMessages(null)}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            ) : null}
             {pendingAttachments.map((att) => {
               const attKey = `${att.kind}:${att.fileId ?? att.url ?? att.label ?? 'img'}`;
               return (

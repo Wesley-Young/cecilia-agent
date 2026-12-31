@@ -16,6 +16,7 @@ export interface WorkspaceSnapshot {
     triggerId: string;
     prompt: string;
     attachments?: PendingPromptRequest['attachments'];
+    selectedMessages?: PendingPromptRequest['selectedMessages'];
   } | null;
 }
 
@@ -234,6 +235,7 @@ class AgentWorkspaceStore {
         triggerId: req.id,
         prompt: req.prompt,
         attachments: req.attachments,
+        selectedMessages: req.selectedMessages,
       },
     });
   }

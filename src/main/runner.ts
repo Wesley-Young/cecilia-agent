@@ -22,7 +22,7 @@ import {
 } from '../types.ts';
 import { createLanguageModel } from './providers.ts';
 import { type AgentStore, toSessionSummary } from './store.ts';
-import { createCeciliaReadOnlyTools, summarizeToolResult } from './tools.ts';
+import { createCeciliaReadOnlyTools, createCeciliaToolRuntime, summarizeToolResult } from './tools.ts';
 
 import { randomUUID } from 'node:crypto';
 
@@ -363,8 +363,10 @@ async function buildCurrentUserMessage(
   ctx: MainExtensionContext,
   currentUserMessage: AgentMessage,
   abortSignal: AbortSignal,
+  selectedContextBlock?: string | null,
 ): Promise<ModelMessage> {
-  const formattedText = formatUserPromptForModel(currentUserMessage);
+  const baseText = formatUserPromptForModel(currentUserMessage);
+  const formattedText = selectedContextBlock ? `${baseText}\n\n${selectedContextBlock}` : baseText;
   const attachments = currentUserMessage.attachments ?? [];
   if (attachments.length === 0) {
     return { role: 'user', content: formattedText };
@@ -411,7 +413,12 @@ function composeModelMessages(
   for (const item of history) {
     if (item.role === 'user') {
       if (item.text.trim()) {
-        messages.push({ role: 'user', content: formatUserPromptForModel(item) });
+        const base = formatUserPromptForModel(item);
+        const note =
+          item.selectedMessages && item.selectedMessages.messageIds.length > 0
+            ? `\n[此轮附带了 ${item.selectedMessages.messageIds.length} 条多选消息]`
+            : '';
+        messages.push({ role: 'user', content: `${base}${note}` });
       }
     } else if (item.role === 'assistant' && item.text.trim()) {
       messages.push({ role: 'assistant', content: item.text });
@@ -584,12 +591,24 @@ export class AgentRunner {
     const { provider, modelId, apiKey } = await this.resolveModel(input.providerId, input.modelId);
     const settings = await this.store.getSettings();
 
+    const normalizedSelected =
+      input.selectedMessages && input.selectedMessages.messageIds.length > 0
+        ? {
+            peer: input.selectedMessages.peer,
+            peerTitle: input.selectedMessages.peerTitle,
+            messageIds: Array.from(
+              new Set(input.selectedMessages.messageIds.filter((id) => Number.isInteger(id) && id > 0)),
+            ),
+          }
+        : undefined;
+
     const now = Date.now();
     const userMessage: AgentMessage = {
       id: `msg-${randomUUID().slice(0, 10)}`,
       role: 'user',
       text: prompt,
       attachments: input.attachments?.length ? input.attachments : undefined,
+      selectedMessages: normalizedSelected && normalizedSelected.messageIds.length > 0 ? normalizedSelected : undefined,
       createdAt: now,
     };
 
@@ -1016,9 +1035,26 @@ export class AgentRunner {
       });
 
       const webToolsApiKey = await this.store.resolveWebToolsApiKey();
-      const tools = createCeciliaReadOnlyTools(this.ctx, boundPeer, { webToolsApiKey });
+      const toolRuntime = createCeciliaToolRuntime(this.ctx, boundPeer);
+      const tools = createCeciliaReadOnlyTools(this.ctx, boundPeer, { webToolsApiKey, runtime: toolRuntime });
       const system = buildSystemPrompt(this.ctx, settings, boundPeer, boundPeerTitle);
-      const currentUserModelMessage = await buildCurrentUserMessage(this.ctx, userMessage, controller.signal);
+      const selectedContextBlock =
+        userMessage.selectedMessages && userMessage.selectedMessages.messageIds.length > 0
+          ? await toolRuntime
+              .formatSelectedMessagesBlock(
+                userMessage.selectedMessages.peer,
+                userMessage.selectedMessages.peerTitle,
+                userMessage.selectedMessages.messageIds,
+                controller.signal,
+              )
+              .catch(() => null)
+          : null;
+      const currentUserModelMessage = await buildCurrentUserMessage(
+        this.ctx,
+        userMessage,
+        controller.signal,
+        selectedContextBlock,
+      );
 
       let { summary: activeSummary, messages: effectiveHistory } = resolveEffectiveHistory(priorHistory, session);
       let messages = composeModelMessages(effectiveHistory, activeSummary, currentUserModelMessage);
