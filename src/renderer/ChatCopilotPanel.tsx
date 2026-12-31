@@ -405,6 +405,7 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
                 isOpen={historyOpen}
                 onOpenChange={setHistoryOpen}
                 placement="bottom end"
+                offset={6}
                 aria-label="本聊历史对话"
                 className="cag-history-popover"
                 trigger={
@@ -413,6 +414,7 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
                   </Button>
                 }
               >
+                <div className="cag-history-header">历史对话</div>
                 <div className="cag-history-list">
                   {history.map((item) => {
                     const active = session?.id === item.id;
@@ -432,18 +434,20 @@ export function ChatCopilotPanel({ ctx, conversation, isOpen, close }: ChatCopil
                             <span>{item.messageCount} 条</span>
                           </div>
                         </button>
-                        {active ? <Check size={13} className="cag-history-check" aria-hidden="true" /> : null}
-                        <button
-                          type="button"
-                          className="cag-history-delete"
-                          aria-label={`删除 ${item.title}`}
-                          onClick={() => {
-                            setHistoryOpen(false);
-                            setDeleteTarget(item);
-                          }}
-                        >
-                          <Trash2 size={12} />
-                        </button>
+                        <div className="cag-history-trailing">
+                          {active ? <Check size={13} className="cag-history-check" aria-hidden="true" /> : null}
+                          <button
+                            type="button"
+                            className="cag-history-delete"
+                            aria-label={`删除 ${item.title}`}
+                            onClick={() => {
+                              setHistoryOpen(false);
+                              setDeleteTarget(item);
+                            }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
